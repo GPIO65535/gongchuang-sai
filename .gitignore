@@ -1,0 +1,48 @@
+# Keil compiler and linker output
+*.o
+*.obj
+*.d
+*.crf
+*.axf
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+*.lnp
+*.dep
+*.build_log.htm
+/MDK-ARM/GC/*.htm
+
+# Keil user settings and local debugger configuration
+*.uvguix.*
+*.uvopt
+*.uvoptx
+/MDK-ARM/DebugConfig/
+
+# Logs, temporary files, and backups
+*.log
+*.log.*
+*.tmp
+*.bak
+*.Bak
+*~
+
+# Local editor and CubeMX metadata
+.vscode/
+.idea/
+.mxproject
+.DS_Store
+Thumbs.db
+
+# Host test binaries and generated validation reports
+*.exe
+__pycache__/
+*.py[cod]
+/tests/cubemx-*.txt
+/tests/board-migration.diff
+
+# Local credentials
+.env
+.env.*
+!.env.example
