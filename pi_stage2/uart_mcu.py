@@ -40,6 +40,8 @@ CTRL_MODE_SERVO_ONLY = 3
 SERVO_KEEP = 255
 
 MAX_PWM = 16800
+REOPEN_INTERVAL_S = 1.0       # 串口断开后的重连间隔
+RX_ERRORS_BEFORE_REOPEN = 3   # 连续读失败这么多次才判定设备已掉线
 
 RE_S1_STATUS = re.compile(
     r"\[S1\] t=(\d+) z=(\d+) st=(\w+) flt=(\d+) ph=(\d+) yaw10=(-?\d+) tgt10=(-?\d+)"
@@ -208,6 +210,7 @@ class McuTelemetry:
     roll_deg: float = 0.0
     pitch_deg: float = 0.0
     last_rx_t: float = 0.0
+    last_status_t: float | None = None   # 最近一条 [S1] 状态行的时间；从未收到则为 None
     rx_bytes: int = 0
     rx_lines: int = 0
     tx_turn_frames: int = 0
@@ -249,6 +252,8 @@ class UartMcu:
         self._seq = 0
         self._lines: deque[str] = deque(maxlen=2000)
         self._serial_err: str | None = None
+        self._serial_spec = serial_spec
+        self._auto_reopen = serial_port is None and self.port_name.lower() != "none"
         if serial_port is not None:
             self._ser: RawSerialPort | None = serial_port
         else:
@@ -269,6 +274,7 @@ class UartMcu:
         self._roll_deg = 0.0
         self._pitch_deg = 0.0
         self._last_rx_t = 0.0
+        self._last_status_t: float | None = None
         self._rx_bytes = 0
         self._rx_lines = 0
         self._tx_turn_frames = 0
@@ -311,6 +317,7 @@ class UartMcu:
                 roll_deg=self._roll_deg,
                 pitch_deg=self._pitch_deg,
                 last_rx_t=self._last_rx_t,
+                last_status_t=self._last_status_t,
                 rx_bytes=self._rx_bytes,
                 rx_lines=self._rx_lines,
                 tx_turn_frames=self._tx_turn_frames,
@@ -320,6 +327,27 @@ class UartMcu:
                 last_boot_line=self._last_boot_line,
                 serial_err=self._serial_err,
             )
+
+    def _clear_err(self, kind: str) -> None:
+        """同方向通信恢复正常后清除错误，避免一次写超时让整场比赛停摆。"""
+        if self._serial_err is not None and self._serial_err.startswith(kind):
+            self._serial_err = None
+
+    def _reopen(self) -> None:
+        """重新打开掉线的串口；失败时保留错误信息，等下一轮再试。"""
+        port = resolve_serial_port(self._serial_spec)
+        try:
+            ser = RawSerialPort(port, self.baud)
+            if not ser.is_open():
+                raise OSError(f"serial port not found: {self._serial_spec}")
+        except Exception as exc:
+            with self._lock:
+                self._serial_err = f"OPEN: {exc}"
+            return
+        with self._lock:
+            self._ser = ser
+            self.port_name = port
+            self._serial_err = None
 
     def recent_lines(self, n: int = 80) -> list[str]:
         with self._lock:
@@ -343,6 +371,7 @@ class UartMcu:
                 try:
                     if self._ser.write(pkt):
                         self._tx_turn_frames += 1
+                        self._clear_err("TX")
                 except Exception as exc:
                     self._serial_err = f"TX: {exc}"
             return pkt
@@ -376,6 +405,7 @@ class UartMcu:
                 try:
                     if self._ser.write(pkt):
                         self._tx_ctrl_frames += 1
+                        self._clear_err("TX")
                         if plow_deg != SERVO_KEEP:
                             self._last_plow_deg = max(0, min(180, int(plow_deg)))
                         if cam_deg != SERVO_KEEP:
@@ -411,6 +441,7 @@ class UartMcu:
             m = RE_S1_STATUS.search(clean)
             if m:
                 prev_state = self._state
+                self._last_status_t = t_now
                 self._mcu_ms = int(m.group(1))
                 self._zone = int(m.group(2))
                 self._state = m.group(3)
@@ -433,18 +464,33 @@ class UartMcu:
 
     def _rx_loop(self) -> None:
         buf = bytearray()
+        rx_errors = 0
         with open(self.log_path, "a", encoding="utf-8", buffering=1) as fp:
             while not self._stop_event.is_set():
                 if self._ser is None or not self._ser.is_open():
-                    time.sleep(0.1)
+                    if self._auto_reopen:
+                        self._stop_event.wait(REOPEN_INTERVAL_S)
+                        if not self._stop_event.is_set():
+                            self._reopen()
+                    else:
+                        time.sleep(0.1)
                     continue
                 try:
                     chunk = self._ser.read(256, timeout=0.05)
                 except Exception as exc:
+                    rx_errors += 1
                     with self._lock:
                         self._serial_err = f"RX: {exc}"
+                        if self._auto_reopen and rx_errors >= RX_ERRORS_BEFORE_REOPEN:
+                            self._ser.close()
+                            buf.clear()
+                            rx_errors = 0
                     time.sleep(0.2)
                     continue
+                rx_errors = 0
+                if chunk:
+                    with self._lock:
+                        self._clear_err("RX")
                 if not chunk:
                     continue
                 with self._lock:

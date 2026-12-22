@@ -93,6 +93,12 @@ def _box(cid: int, x1: int, y1: int, x2: int, y2: int, score: float = 0.9, div_x
     }
 
 
+def _jump(ctrl: Stage2Controller, state: str, phase: str, t0: float, deadline: float) -> None:
+    """直接把控制器放到指定阶段，并清掉上一步时间，避免被当成断帧。"""
+    ctrl.state, ctrl.phase, ctrl.t0, ctrl.deadline = state, phase, t0, deadline
+    ctrl._prev_step_t = None
+
+
 def _make_zone_image(
     *,
     is_red: bool = True,
@@ -282,14 +288,13 @@ def test_competition_rules_and_green_first():
     assert legal_load([CID_CASUALTY, CID_CASUALTY], need_first_green=False) is None
     assert legal_load([CID_CASUALTY, CID_ORDINARY], need_first_green=False) is None
 
-    # Pure OpenCV mid-game ramming: 2 leftover YOLO blocks without an OpenCV pile blob MUST NOT ram!
+    # Pure OpenCV ramming: without an OpenCV pile blob there is never a ram
     g1 = _box(CID_ORDINARY, 560, 340, 620, 400)
     o1 = _box(CID_CASUALTY, 560, 340, 630, 410)
-    o2 = _box(CID_CASUALTY, 640, 345, 710, 415)
-    assert detect_ram_cluster([o1, o2], [], allow_yolo_opening_fallback=False) is None
+    assert detect_ram_cluster([]) is None
     # A valid OpenCV big-pile region triggers ramming regardless of YOLO box count
     cv_big = [{"x1": 400, "y1": 310, "x2": 760, "y2": 450, "cx": 580.0, "cy": 380.0, "area": 32000, "pile_score": 3.5}]
-    assert detect_ram_cluster([g1], cv_big, allow_yolo_opening_fallback=False) == (580.0, 450)
+    assert detect_ram_cluster(cv_big) == (580.0, 450)
 
     # Before first green, choose_target ignores orange/black and picks green
     assert choose_target([o1, _box(CID_CORE, 500, 360, 560, 420)], need_first_green=True) is None
@@ -356,11 +361,12 @@ def test_ramp_push_rolling_vs_standing_and_rim_floor_and_full_delivery(tmp_path:
     zone_view = _box(CID_RED_ZONE, 320, 220, 960, 460, 0.92, div_xy=None)
     green_in_left = _box(CID_ORDINARY, 410, 280, 520, 380, 0.88)
     ctrl.step(2.55, [zone_view, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.55)
-    ctrl.step(2.65, [zone_view, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.65)
+    zone_far = _box(CID_RED_ZONE, 350, 215, 930, 440, 0.92, div_xy=None)  # reversing -> zone shrinks
+    ctrl.step(2.65, [zone_far, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.65)
     assert ctrl.drop_verified is True
 
     # Finish RETREAT -> UTURN -> yaw within 8 deg tolerance (e.g. 172.5 deg) completes delivery!
-    ctrl.step(3.25, [zone_view, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=3.25)
+    ctrl.step(3.25, [zone_far, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=3.25)
     assert ctrl.phase == "UTURN"
     ctrl.step(3.60, [], mcu_yaw_deg=172.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=3.60)
     assert ctrl.state == "SCAN"
@@ -405,7 +411,7 @@ def test_edge_sight_updates_home_yaw_and_blue_casualty_right_bay(tmp_path: Path)
     assert -28.0 <= ctrl.home_zone_yaw <= 28.0
 
     # Standing commit with casualty (cid=2) uses gentler CASUALTY_RAMP_STAND_S and CASUALTY_RAMP_PWM
-    ctrl.state, ctrl.phase, ctrl.t0, ctrl.deadline = "DELIVER", "APPROACH_ZONE", 2.0, 8.0
+    _jump(ctrl, "DELIVER", "APPROACH_ZONE", 2.0, 8.0)
     ctrl.fwd_t0 = None
     # Right bay centered near 640: div_x=480, x2=800 -> right bay center = 640
     blue_commit = _box(CID_BLUE_ZONE, 220, 240, 800, 490, 0.92, div_xy=(480, 360))
@@ -415,14 +421,15 @@ def test_edge_sight_updates_home_yaw_and_blue_casualty_right_bay(tmp_path: Path)
     assert cmd_cas.speed_pwm == CASUALTY_RAMP_PWM
 
     # Retreat verifies casualty in RIGHT bay of blue safe zone (not left bay!)
-    ctrl.phase, ctrl.t0, ctrl.deadline = "RETREAT", 3.0, 4.05
+    _jump(ctrl, "DELIVER", "RETREAT", 3.0, 4.05)
     ctrl.retreat_yaw = 0.0
     blue_view = _box(CID_BLUE_ZONE, 300, 220, 980, 460, 0.92, div_xy=(640, 340))
     orange_in_right = _box(CID_CASUALTY, 740, 280, 880, 380, 0.88)
     ctrl.step(3.50, [blue_view, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=3.50)
     ctrl.step(3.60, [blue_view, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=3.60)
     assert ctrl.drop_verified is True
-    ctrl.step(4.10, [blue_view, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=4.10)
+    blue_far = _box(CID_BLUE_ZONE, 330, 215, 950, 430, 0.92, div_xy=(640, 330))
+    ctrl.step(4.10, [blue_far, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=4.10)
     assert ctrl.phase == "UTURN"
     ctrl.step(4.50, [], mcu_yaw_deg=174.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=4.50)
     assert ctrl.state == "SCAN"
@@ -470,14 +477,10 @@ def test_departure_zone_rejected_and_ram_abort_does_not_burn_count(tmp_path: Pat
 
     # 4. Opening center pile where outer orange/blue occlude inner green (need_first_green=True):
     # MUST immediately ram instead of spinning in place!
-    opening_dets = [
-        _box(CID_CASUALTY, 723, 210, 785, 274),
-        _box(CID_CASUALTY, 622, 220, 695, 289),
-        _box(CID_HAZARD, 575, 225, 627, 279),
-        _box(CID_HAZARD, 688, 240, 727, 281),
-    ]
+    opening_blob = [{"x1": 575, "y1": 210, "x2": 785, "y2": 289, "cx": 680.0, "cy": 250.0, "area": 13200, "pile_score": 2.9}]
+    opening_dets = [_box(CID_CASUALTY, 723, 210, 785, 274), _box(CID_HAZARD, 575, 225, 627, 279)]
     ctrl_open = Stage2Controller(log_dir=tmp_path)
-    ctrl_open.step(1.0, opening_dets, mcu_yaw_deg=-50.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
+    ctrl_open.step(1.0, opening_dets, mcu_yaw_deg=-50.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=opening_blob)
     assert ctrl_open.state == "RAM" and ctrl_open.phase == "AIM"
 
 
@@ -491,13 +494,15 @@ def test_stuck_prop_protection_and_strict_blue_guard(tmp_path: Path):
     assert ctrl.state == "DELIVER" and ctrl.prop_count == 0
 
     # 2. Genuine long-duration turn stall (>=2.2s with <3 deg yaw progress) DOES trigger U8=108 deg prop!
-    ctrl.state, ctrl.phase, ctrl.t0, ctrl.deadline = "DELIVER", "UTURN", 20.0, 23.0
+    _jump(ctrl, "DELIVER", "UTURN", 20.0, 23.0)
     ctrl.uturn_yaw = 180.0
-    ctrl.step(20.05, [], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
-    ctrl.step(20.10, [], mcu_yaw_deg=0.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
-    ctrl.step(21.50, [], mcu_yaw_deg=1.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
+    for i in range(29):  # 20.05 .. 21.45 s at 20 Hz
+        ctrl.step(20.05 + 0.05 * i, [], mcu_yaw_deg=0.05 * i, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
     assert ctrl.state == "DELIVER"  # 1.4s is NOT enough -> no false trigger
-    cmd = ctrl.step(22.40, [], mcu_yaw_deg=1.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
+    for i in range(29, 48):
+        cmd = ctrl.step(20.05 + 0.05 * i, [], mcu_yaw_deg=1.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
+        if ctrl.state == "RECOVER":
+            break
     assert ctrl.state == "RECOVER" and ctrl.phase == "PROP_PUSH"
     assert cmd.plow_deg == PLOW_PROP_DEG and cmd.speed_pwm == 0
 

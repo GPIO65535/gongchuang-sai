@@ -1,7 +1,7 @@
 """Vision post-processing pipeline for gray-plow competition robot (1280x720).
 
 Design principles:
-  - Gray plow ONLY: all legacy orange plow masks, cutouts, and low_cv black detection removed.
+  - Gray plow ONLY (masks and pocket polygons below are all gray-plow geometry).
   - High-cam (U7=105 deg): v3 YOLO + purple-rim geometric safe-zone fusion + robust divider
     `div_xy` strictly constrained to horizontal [0.35, 0.65] of safe-zone width + CV big-pile
     connected-component detector + Stage-1 center-material cluster.
@@ -61,6 +61,15 @@ GRAY_TOOTH_RIGHT = 1066
 DIV_X_MIN_FRAC = 0.35
 DIV_X_MAX_FRAC = 0.65
 HIGH_CAM_HORIZON_Y2 = 145
+# 高位相机的近似地面透视：地平线约在 y=120，水平方向约 0.065 度/像素（焦距约 880 像素）
+GROUND_HORIZON_Y = 120.0
+FOCAL_PX = 880.0
+
+# 大堆判据：把连通区域按颜色拆开，用面积折算“相当于几块”，与 YOLO 框数无关。
+# 橙块是 2:1 长方体，横放时按 2 倍单块面积折算，避免把 1~2 块零散橙块当成大堆。
+PILE_MIN_BLOCKS = 2.7          # 折算块数下限：1~2 块不撞，3 块及以上才撞（需实车复核）
+PILE_FRAGMENT_FRAC = 0.35      # 小于单块面积此比例的碎片按面积折算，不算整块
+PILE_DARK_MAX_BLOCKS = 0.4     # 黑色区域可能是阴影，最多只折算这么多
 
 # Low-cam pocket capture thresholds (gray plow, U7=160 deg)
 GRAB_OPEN_CY_MIN = 260
@@ -278,7 +287,9 @@ def safe_zone_bay_bounds(
     return x1, div_x, div_x, used_fallback
 
 
-def compute_safe_zone_aim_x(zone_box: Mapping[str, Any], carrying_cid: int = CID_ORDINARY) -> float:
+def compute_safe_zone_aim_x(
+    zone_box: Mapping[str, Any], carrying_cid: int = CID_ORDINARY, *, frame_w: int = 1280
+) -> float:
     """Aim at the center of the target bay: LEFT for supplies (0/1), RIGHT for casualty (2)."""
     x1 = float(zone_box["x1"])
     x2 = float(zone_box["x2"])
@@ -286,6 +297,12 @@ def compute_safe_zone_aim_x(zone_box: Mapping[str, Any], carrying_cid: int = CID
     bay_left, bay_right, _, used_fallback = safe_zone_bay_bounds(zone_box, carrying_cid)
     if not used_fallback:
         return 0.5 * (bay_left + bay_right)
+    # 只有目标舱一侧被画面切掉时，残缺框的几何中心会落在另一舱；
+    # 此时朝被切的一侧瞄准，让车转到能看全目标舱为止。
+    cut_left, cut_right = x1 <= 4.0, x2 >= float(frame_w - 4)
+    casualty = int(carrying_cid) == CID_CASUALTY
+    if cut_left != cut_right and cut_right == casualty:
+        return (x1 + 0.95 * w) if casualty else (x1 + 0.05 * w)
     # Slightly away from 50% center divider when falling back to geometry
     return (x1 + 0.73 * w) if int(carrying_cid) == CID_CASUALTY else (x1 + 0.27 * w)
 
@@ -307,12 +324,28 @@ def reached_zone_rim(
     return False
 
 
+def zone_rim_y_at(zone: Mapping[str, Any], x: float, off_axis_deg: float, *, frame_w: int = 1280) -> float:
+    """安全区前沿在图像第 x 列的纵坐标；off_axis_deg 为航向相对正面的偏角，左正右负。
+
+    斜着看时，框的下沿只对应离车最近的那个角，其他列的前沿更高。直接用框下沿比较，
+    会把停在紫边外的物块误判成已入舱。
+    """
+    theta = math.radians(max(-60.0, min(60.0, float(off_axis_deg))))
+
+    def nearness(px: float) -> float:
+        return max(0.05, math.cos(theta) + math.sin(theta) * (px - 0.5 * frame_w) / FOCAL_PX)
+
+    nearest = max(nearness(float(zone["x1"])), nearness(float(zone["x2"])))
+    return GROUND_HORIZON_Y + (float(zone["y2"]) - GROUND_HORIZON_Y) * nearness(x) / nearest
+
+
 def item_in_target_bay(
     dets: list[dict],
     home_cid: int,
     carrying_cid: int,
     *,
     frame_w: int = 1280,
+    off_axis_deg: float = 0.0,
 ) -> bool:
     """Trustworthy verification that the delivered item sits inside the correct safe-zone bay.
 
@@ -363,10 +396,11 @@ def item_in_target_bay(
         if float(d.get("score") or 0.0) < 0.38:
             continue
         dh = float(d["y2"]) - float(d["y1"])
+        rim_y = zone_rim_y_at(z, bbox_center(d)[0], off_axis_deg, frame_w=frame_w)
         if (
             bay_left + margin_x < float(d["x1"])
             and float(d["x2"]) < bay_right - margin_x
-            and (y1 + 0.08 * h) < float(d["y2"]) < (y2 - max(0.08 * h, 0.45 * dh))
+            and (y1 + 0.08 * h) < float(d["y2"]) < (rim_y - max(0.08 * h, 0.45 * dh))
         ):
             return True
     return False
@@ -715,6 +749,22 @@ def detect_safe_zones_geo(frame: np.ndarray) -> list[dict]:
     return out
 
 
+def _count_blocks_by_area(
+    mask: np.ndarray, *, px_area: float, sx: float, single_w: float, long_blocks: bool = False
+) -> float:
+    """按连通区域面积折算块数；long_blocks=True 时横放的 2:1 橙块按两倍单块面积折算。"""
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    single_area = single_w * single_w
+    total = 0.0
+    for i in range(1, n):
+        area = float(stats[i, cv2.CC_STAT_AREA]) * px_area
+        width = float(stats[i, cv2.CC_STAT_WIDTH]) * sx
+        unit = 2.0 * single_area if long_blocks and width >= 1.5 * single_w else single_area
+        blocks = area / unit
+        total += 1.0 if PILE_FRAGMENT_FRAC <= blocks < 1.0 else blocks
+    return total
+
+
 def detect_pile_blobs_cv(
     raw_frame: np.ndarray,
     dets: list[dict],
@@ -851,10 +901,19 @@ def detect_pile_blobs_cv(
         # while ignoring isolated single blocks and loose 2-block leftovers!
         single_w = max(68.0, 0.27 * (float(y2) - 120.0))
         single_area = single_w * single_w
-        wide_pile = bw >= max(185.0, 2.15 * single_w) and tot_area >= max(13000.0, 1.75 * single_area)
-        dense_pile = tot_area >= max(20000.0, 2.30 * single_area)
-        packed_mixed = mixed_colors and bw >= max(165.0, 1.95 * single_w) and tot_area >= max(12500.0, 1.65 * single_area)
+        wide_pile = bw >= max(150.0, 2.15 * single_w) and tot_area >= max(9000.0, 1.75 * single_area)
+        dense_pile = tot_area >= max(11000.0, 2.30 * single_area)
+        packed_mixed = mixed_colors and bw >= max(145.0, 1.95 * single_w) and tot_area >= max(9000.0, 1.65 * single_area)
         if not (wide_pile or dense_pile or packed_mixed):
+            continue
+        area_kw = {"px_area": sx * sy, "sx": sx, "single_w": single_w}
+        est_blocks = (
+            _count_blocks_by_area(sub_grn, **area_kw)
+            + _count_blocks_by_area(sub_org, long_blocks=True, **area_kw)
+            + _count_blocks_by_area(sub_blu, **area_kw)
+            + min(PILE_DARK_MAX_BLOCKS, _count_blocks_by_area(sub_drk, **area_kw))
+        )
+        if est_blocks < PILE_MIN_BLOCKS:
             continue
 
         fg_sub = sub_sup | sub_drk | sub_blu
@@ -878,6 +937,7 @@ def detect_pile_blobs_cv(
                 "mixed_colors": bool(mixed_colors),
                 "blue_ratio": round(blue_ratio, 3),
                 "pile_score": round(tot_area / max(1.0, single_area), 2),
+                "est_blocks": round(est_blocks, 2),
                 "source": "cv_pile",
             }
         )

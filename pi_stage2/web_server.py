@@ -90,7 +90,7 @@ def render_annotated_jpeg(
             )
             cv2.putText(
                 frame,
-                f"PILE A={bl['area']}",
+                f"PILE A={bl['area']} N={bl.get('est_blocks', 0)}",
                 (bx1, max(18, by1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.5,
@@ -263,6 +263,7 @@ async function refresh(){
       ['MCU 状态', `${m.state} z=${m.zone} flt=${m.fault} yaw=${m.yaw_deg}°`],
       ['Stage-2 FSM', `${f.state}:${f.phase} (${f.reason})`],
       ['得分统计', `绿=${f.delivered_ordinary} 周期=${JSON.stringify(f.completed_cycles||{})} 撞散=${f.ram_count}/${f.ram_max}`],
+      ['异常', `暂停=${f.hold_reason||'无'} 串口=${m.serial_err||'正常'} 相机=${s.cam_err||'正常'} 丢帧异常=${s.loop_errors}`],
       ['舵机角度', `U7=${m.last_cam_deg}°  U8=${m.last_plow_deg}°  calib=${s.calib_active}`],
     ];
     document.getElementById('kv').innerHTML=rows.map(([k,v])=>`<div class="k">${k}</div><div>${v}</div>`).join('');
@@ -417,12 +418,12 @@ def make_handler(app: RuntimeApp):
                 code, resp = app.handle_estop()
                 self._send_json(resp, code)
                 return
-            if path == "/api/config":
-                code, resp = app.handle_config(body)
-                self._send_json(resp, code)
-                return
-            if path == "/api/pilot":
-                code, resp = app.handle_pilot(body)
+            handler = {"/api/config": app.handle_config, "/api/pilot": app.handle_pilot}.get(path)
+            if handler is not None:
+                try:
+                    code, resp = handler(body)
+                except (TypeError, ValueError) as exc:
+                    code, resp = HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid_value: {exc}"}
                 self._send_json(resp, code)
                 return
 

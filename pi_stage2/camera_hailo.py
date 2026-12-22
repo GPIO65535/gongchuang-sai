@@ -36,6 +36,8 @@ DEFAULT_CLASSES = (
 FRAME_W = 1280
 FRAME_H = 720
 CAMERA_FPS = 60
+CAMERA_RETRY_S = 1.0         # 相机打不开或断流后的重试间隔
+CAMERA_STALL_S = 1.5         # 连续这么久读不到帧就重新打开设备
 V4L2_BUFFER_COUNT = 2  # MUST stay 2; 1 halves V4L2 MJPG capture rate 60 -> 29fps.
 
 
@@ -211,43 +213,62 @@ class CameraCapture:
             self._latest = snap
             return snap
 
-    def _capture_loop(self) -> None:
+    def _open_device(self) -> cv2.VideoCapture | None:
         configure_v4l2_camera(self.device)
         cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
         if not cap.isOpened():
-            with self._lock:
-                self.cam_err = f"Cannot open {self.device}"
-            return
+            cap.release()
+            return None
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, V4L2_BUFFER_COUNT)
+        return cap
 
-        t0 = perf_counter()
-        n = 0
-        try:
-            while not self._stop_event.is_set():
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    time.sleep(0.05)
-                    continue
-                if self.rotate == 180:
-                    frame = cv2.rotate(frame, cv2.ROTATE_180)
-                ts = time.monotonic()
+    def _capture_loop(self) -> None:
+        """采集主循环：打不开或断流都会重试，比赛中相机松动后可自行恢复。"""
+        while not self._stop_event.is_set():
+            cap = self._open_device()
+            if cap is None:
                 with self._lock:
-                    self._frame_id += 1
-                    self._latest = FrameSnapshot(self._frame_id, ts, frame)
-                    self.cam_err = None
-                n += 1
-                now = perf_counter()
-                if now - t0 >= 1.0:
+                    self.cam_err = f"Cannot open {self.device}"
+                self._stop_event.wait(CAMERA_RETRY_S)
+                continue
+            try:
+                self._read_until_stall(cap)
+            finally:
+                cap.release()
+
+    def _read_until_stall(self, cap: cv2.VideoCapture) -> None:
+        t0 = perf_counter()
+        last_ok = t0
+        n = 0
+        while not self._stop_event.is_set():
+            ok, frame = cap.read()
+            now = perf_counter()
+            if not ok or frame is None:
+                if now - last_ok >= CAMERA_STALL_S:
                     with self._lock:
-                        self.cam_fps = round(n / (now - t0), 1)
-                    t0 = now
-                    n = 0
-        finally:
-            cap.release()
+                        self.cam_err = f"No frames from {self.device}"
+                        self.cam_fps = 0.0
+                    return
+                time.sleep(0.05)
+                continue
+            last_ok = now
+            if self.rotate == 180:
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+            ts = time.monotonic()
+            with self._lock:
+                self._frame_id += 1
+                self._latest = FrameSnapshot(self._frame_id, ts, frame)
+                self.cam_err = None
+            n += 1
+            if now - t0 >= 1.0:
+                with self._lock:
+                    self.cam_fps = round(n / (now - t0), 1)
+                t0 = now
+                n = 0
 
 
 class HailoInferencer:

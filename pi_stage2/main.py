@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from time import perf_counter
+import traceback
 from typing import Any
 
 # Support direct execution (`python3 pi_stage2/main.py`) as well as `python3 -m pi_stage2.main`
@@ -31,6 +32,7 @@ from pi_stage2.stage2_controller import (
     CAM_DOWN_DEG,
     CAM_UP_DEG,
     ControlCommand,
+    PLOW_CLOSE_DEG,
     PLOW_CRUISE_DEG,
     PLOW_OPEN_DEG,
     Stage2Controller,
@@ -54,6 +56,9 @@ from pi_stage2.web_server import (
 )
 
 MATCH_DURATION_S = 180.0
+# 固件状态行周期：行驶中 120ms，停车等待时 1000ms；超过下列时间没更新则航向不可信
+TELEM_STALE_PILOT_S = 0.8
+TELEM_STALE_IDLE_S = 3.0
 ACTIVE_MATCH_STATES = (
     "PRE_MOVE",
     "PRE_MOVE_WAIT",
@@ -125,6 +130,8 @@ class Stage2App:
         self._latest_jpg: bytes | None = None
         self._last_encode_t = 0.0
         self._infer_thread: threading.Thread | None = None
+        self.loop_errors = 0
+        self.last_loop_error: str | None = None
 
         self.mcu_log_dir = Path(mcu_log_dir).expanduser()
         self.stage2_log_dir = Path(stage2_log_dir).expanduser()
@@ -258,9 +265,19 @@ class Stage2App:
     def _is_low_cam(self) -> bool:
         if self.auto_stage2:
             return self.controller.is_low_cam
-        if self.calib_active:
-            return abs(self.calib_u7_deg - CAM_DOWN_DEG) < abs(self.calib_u7_deg - CAM_UP_DEG)
-        return False
+        # 手动模式按最近一次实际下发的 U7 角度判断，点动和标定都适用
+        cam = self.mcu.telemetry().last_cam_deg
+        return abs(cam - CAM_DOWN_DEG) < abs(cam - CAM_UP_DEG)
+
+    @staticmethod
+    def _link_error(telem: McuTelemetry, now: float) -> str | None:
+        """串口报错或 [S1] 状态长时间不更新，都视为链路异常。"""
+        if telem.serial_err is not None:
+            return telem.serial_err
+        if telem.last_status_t is None:
+            return None
+        limit = TELEM_STALE_PILOT_S if telem.state == "STAGE2_PILOT" else TELEM_STALE_IDLE_S
+        return "telemetry_stale" if now - telem.last_status_t > limit else None
 
     def _send_stage2_cmd(self, cmd: ControlCommand) -> None:
         self.mcu.send_ctrl_frame(
@@ -272,7 +289,7 @@ class Stage2App:
         with self.lock:
             telem = self.mcu.telemetry()
             low_cam = self._is_low_cam()
-            plow_closed = telem.last_plow_deg >= int(round(0.5 * (PLOW_OPEN_DEG + 92)))
+            plow_closed = telem.last_plow_deg >= int(round(0.5 * (PLOW_OPEN_DEG + PLOW_CLOSE_DEG)))
             need_blobs = self.auto_stage2 and self.controller.needs_pile_blobs and not low_cam
             alliance = self.alliance
 
@@ -324,7 +341,7 @@ class Stage2App:
                         mcu_fault=telem.fault,
                         mcu_roll_deg=telem.roll_deg,
                         mcu_pitch_deg=telem.pitch_deg,
-                        serial_err=telem.serial_err,
+                        serial_err=self._link_error(telem, now),
                         cam_err=self.source.camera.cam_err,
                     )
                     self._send_stage2_cmd(cmd)
@@ -397,14 +414,27 @@ class Stage2App:
     def _run_loop(self) -> None:
         with self.source.detector:
             while not self.stop_event.is_set():
-                with self.lock:
-                    item_conf = self.item_conf
-                    zone_conf = self.zone_conf
-                res = self.source.next_inference(item_conf=item_conf, zone_conf=zone_conf)
-                if res is None:
-                    time.sleep(0.002)
-                    continue
-                self.step_once(res.frame_id, res.frame_t, res.frame, res.raw_dets, time.monotonic())
+                try:
+                    with self.lock:
+                        item_conf = self.item_conf
+                        zone_conf = self.zone_conf
+                    res = self.source.next_inference(item_conf=item_conf, zone_conf=zone_conf)
+                    if res is None:
+                        time.sleep(0.002)
+                        continue
+                    self.step_once(res.frame_id, res.frame_t, res.frame, res.raw_dets, time.monotonic())
+                except Exception as exc:
+                    # 单帧异常只丢这一帧；不再下发指令时，MCU 会在 250ms 内自动刹停
+                    self._note_loop_error(exc)
+                    time.sleep(0.02)
+
+    def _note_loop_error(self, exc: Exception) -> None:
+        self.loop_errors += 1
+        text = f"{type(exc).__name__}: {exc}"
+        if text != self.last_loop_error or self.loop_errors % 100 == 0:
+            print(f"[GC Stage-2] frame error #{self.loop_errors}: {text}", flush=True)
+            traceback.print_exc()
+        self.last_loop_error = text
 
     # ------------------------------------------------------------------
     # WebServer RuntimeApp implementation
@@ -431,6 +461,8 @@ class Stage2App:
                 "match_expired": self.match_expired,
                 "cam_fps": self.source.camera.cam_fps,
                 "cam_err": self.source.camera.cam_err,
+                "loop_errors": self.loop_errors,
+                "last_loop_error": self.last_loop_error,
                 "infer_fps": self.source.infer_fps,
                 "infer_p50_ms": self.source.detector.p50_ms,
                 "mcu": {
