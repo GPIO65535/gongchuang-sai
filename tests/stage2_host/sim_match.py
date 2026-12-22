@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import math
 import random
 
 from pi_stage2.stage2_controller import CAM_DOWN_DEG, PLOW_CLOSE_DEG, Stage2Controller
 from pi_stage2.uart_mcu import CTRL_MODE_DRIVE_YAW, CTRL_MODE_TURN_YAW, wrap_yaw_deg
+from pi_stage2 import vision_pipeline
 from pi_stage2.vision_pipeline import CID_BLUE_ZONE, CID_CASUALTY, CID_RED_ZONE
 
 F_PX = 880.0   # 与控制器标定的 0.065 度/像素一致
@@ -29,7 +31,14 @@ class Block:
 
 
 class MatchSim:
-    def __init__(self, seed: int, alliance: str, *, full_speed_mps: float = 1.8) -> None:
+    def __init__(
+        self, seed: int, alliance: str, *, full_speed_mps: float = 1.8, split_zone: bool = False
+    ) -> None:
+        # split_zone：按 2026-12-22 实车日志的现象，首次卸货后安全区框时常被拆开或只剩一半
+        self.split_zone, self.split_rng = split_zone, random.Random(seed + 1000)
+        self.split_kind, self.split_until = "full", 0.0
+        self.wheel, self.wheel_t, self.drive_since = (0, 0), 0.0, None
+        self.lag_rng, self.start_lag = random.Random(seed + 2000), 0.12
         self.speed_per_pwm = full_speed_mps / 16800.0   # 真实车速未测，按假设值扫描
         self.rng = random.Random(seed)
         self.alliance = alliance
@@ -90,8 +99,23 @@ class MatchSim:
                     if mid:
                         div = sum(640 + F_PX * r / f for f, r in mid) / len(mid)
                         z["div_xy"] = (int(div), (z["y1"] + z["y2"]) // 2)
-                    out.append(z)
-        return [d for d in out if d is not None]
+                    out.extend(self._split(z, cid) if z["div_xy"] is not None else [z])
+        out = [d for d in out if d is not None]
+        merge = getattr(vision_pipeline, "merge_zone_fragments", None)
+        return merge(out) if merge is not None else out
+
+    def _split(self, z: dict, cid: int) -> list[dict]:
+        if not self.split_zone or cid != self.home or not self.delivered:
+            return [z]
+        if self.t >= self.split_until:
+            self.split_until = self.t + self.split_rng.uniform(0.2, 1.2)
+            self.split_kind = self.split_rng.choices(("full", "both", "right", "left"), (3, 2, 3, 2))[0]
+        if self.split_kind == "full":
+            return [z]
+        div = z["div_xy"][0]
+        left, right = dict(z, x2=div - 8, div_xy=None), dict(z, x1=div + 8, div_xy=None)
+        parts = {"both": [left, right], "left": [left], "right": [right]}[self.split_kind]
+        return [p for p in parts if p["x2"] - p["x1"] >= 24]
 
     def _move(self, cmd, dt: float) -> None:
         turn = 0.0
@@ -104,10 +128,22 @@ class MatchSim:
             turn = 0.0 if self.turn_done else math.copysign(min(abs(err), 85.0 * dt), err)
         else:
             self.turn_goal = None
-            target_v = cmd.speed_pwm * self.speed_per_pwm if cmd.mode == CTRL_MODE_DRIVE_YAW else 0.0
-            if target_v:
+            driving = cmd.mode == CTRL_MODE_DRIVE_YAW and cmd.speed_pwm != 0
+            if not driving:
+                self.drive_since = None
+            elif self.drive_since is None:
+                self.drive_since, self.start_lag = self.t, self.lag_rng.uniform(0.06, 0.15)
+            # 起步延迟取自实车日志（0.06~0.15s 后车轮才有输出），之后是固件的 160ms 斜坡
+            age = self.t - self.drive_since - self.start_lag if driving else 0.0
+            target_v = cmd.speed_pwm * self.speed_per_pwm * max(0.0, min(1.0, age / 0.16)) if driving else 0.0
+            if driving:
                 err = wrap_yaw_deg(cmd.target_yaw_deg - 2.5 - self.yaw)   # 直行时略微右偏
                 turn = max(-60.0 * dt, min(60.0 * dt, err))
+        if cmd.mode == CTRL_MODE_TURN_YAW:
+            self.drive_since = None
+        if self.t - self.wheel_t >= 0.12:    # [S1] 状态行每 120ms 一条
+            pwm = int(target_v / self.speed_per_pwm)
+            self.wheel, self.wheel_t = (pwm, pwm), self.t
         self.vel += (target_v - self.vel) * min(1.0, dt / 0.08)
         self.yaw = wrap_yaw_deg(self.yaw + turn)
         a = math.radians(self.yaw)
@@ -149,11 +185,13 @@ class MatchSim:
 
     def run(self, seconds: float = 180.0, dt: float = 0.033) -> None:
         dets, frame_t = [], 0.0
+        has_wheel = "wheel_pwm" in inspect.signature(Stage2Controller.step).parameters
         while self.t < seconds:
             self.t += dt
             cmd = self.ctrl.step(
                 self.t, dets, mcu_yaw_deg=self.yaw, mcu_state="STAGE2_PILOT", mcu_zone=3,
                 alliance=self.alliance, frame_t=frame_t,
+                **({"wheel_pwm": self.wheel, "wheel_t": self.wheel_t} if has_wheel else {}),
             )
             self.states.add(self.ctrl.state)
             self._move(cmd, dt)

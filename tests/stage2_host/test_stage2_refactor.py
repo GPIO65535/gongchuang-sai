@@ -183,6 +183,8 @@ def test_uart_protocol_and_s1_parser(tmp_path: Path):
     assert (t, seq, mode, spd, yaw10, plow, cam) == (MSG_TYPE_CTRL, 9, CTRL_MODE_DRIVE_YAW, 16800, -455, 75, 105)
 
     mcu = UartMcu(serial_spec="none", log_dir=tmp_path)
+    snap = mcu.parse_line("[S1] t=1114 z=3 st=STAGE2_PILOT flt=0 ph=1 yaw10=163 tgt10=154 dps10=44 r10=1 p10=-7 L=6743 R=-4957 frm=100", now=4.9)
+    assert snap.wheel_pwm == (6743, -4957) and snap.last_status_t == 4.9
     snap = mcu.parse_line("[S1] t=1234 z=3 st=ARRIVED_STOP flt=0 ph=2 yaw10=-125 tgt10=0 dps10=0 r10=0 p10=0 L=0 R=0 frm=99", now=5.0)
     assert snap is not None
     assert snap.state == "ARRIVED_STOP"
@@ -246,19 +248,20 @@ def test_field_map_left_supply_right_casualty_for_red_and_blue():
 
     # Both alliances when facing own safe zone: LEFT = supply (0/1), RIGHT = casualty (2)
     for home_cid in (CID_RED_ZONE, CID_BLUE_ZONE):
-        zone_with_div = _box(home_cid, 300, 220, 980, 480, div_xy=(640, 350))
-        zone_no_div = _box(home_cid, 300, 220, 980, 480, div_xy=None)
+        # 宽深比按实车日志取 3.2（完整安全区）；更窄的框只会是半个舱
+        zone_with_div = _box(home_cid, 300, 185, 980, 332, div_xy=(640, 260))
+        zone_no_div = _box(home_cid, 300, 185, 980, 332, div_xy=None)
 
         for z in (zone_with_div, zone_no_div):
             assert compute_safe_zone_aim_x(z, CID_ORDINARY) < 640.0
             assert compute_safe_zone_aim_x(z, CID_CORE) < 640.0
             assert compute_safe_zone_aim_x(z, CID_CASUALTY) > 640.0
 
-            green_left = _box(CID_ORDINARY, 400, 290, 520, 390, 0.85)
-            green_right = _box(CID_ORDINARY, 760, 290, 880, 390, 0.85)
-            black_left = _box(CID_CORE, 410, 290, 530, 390, 0.85)
-            orange_right = _box(CID_CASUALTY, 750, 290, 890, 390, 0.85)
-            orange_left = _box(CID_CASUALTY, 400, 290, 540, 390, 0.85)
+            green_left = _box(CID_ORDINARY, 430, 225, 480, 280, 0.85)
+            green_right = _box(CID_ORDINARY, 790, 225, 840, 280, 0.85)
+            black_left = _box(CID_CORE, 440, 225, 490, 280, 0.85)
+            orange_right = _box(CID_CASUALTY, 770, 225, 860, 280, 0.85)
+            orange_left = _box(CID_CASUALTY, 420, 225, 510, 280, 0.85)
 
             assert item_in_target_bay([z, green_left], home_cid, CID_ORDINARY)
             assert not item_in_target_bay([z, green_right], home_cid, CID_ORDINARY)
@@ -267,7 +270,7 @@ def test_field_map_left_supply_right_casualty_for_red_and_blue():
             assert not item_in_target_bay([z, orange_left], home_cid, CID_CASUALTY)
 
             # Hazard inside target bay invalidates delivery verification
-            haz_left = _box(CID_HAZARD, 420, 300, 500, 380, 0.80)
+            haz_left = _box(CID_HAZARD, 520, 230, 565, 280, 0.80)
             assert not item_in_target_bay([z, green_left, haz_left], home_cid, CID_ORDINARY)
 
 
@@ -339,15 +342,15 @@ def test_ramp_push_rolling_vs_standing_and_rim_floor_and_full_delivery(tmp_path:
     ctrl.home_zone_yaw = 0.0
     ctrl.fwd_t0 = 1.0  # continuous forward already >= 0.25s -> ROLLING
 
-    # Zone at commit distance (y2=490, width=540, left bay centered near x=640: x1=480, div=800 -> aim=640)
-    zone_commit = _box(CID_RED_ZONE, 480, 240, 1020, 490, 0.92, div_xy=(800, 360))
+    # Zone at commit distance (y2=490, right edge cropped by frame, left bay center = 640)
+    zone_commit = _box(CID_RED_ZONE, 344, 240, 1279, 490, 0.92, div_xy=(936, 360))
     cmd = ctrl.step(1.4, [zone_commit], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=1.4)
     assert ctrl.state == "DELIVER" and ctrl.phase == "RAMP_PUSH"
     assert ctrl.active_ramp_push_s == pytest.approx(RAMP_ROLL_S)
     assert cmd.speed_pwm == RAMP_PWM and cmd.plow_deg == PLOW_PRELIFT_DEG
 
     # Early rim detection at elapsed=0.20s (< 0.34s floor) MUST NOT stop early!
-    zone_rim = _box(CID_RED_ZONE, 280, 280, 1000, 670, 0.92)
+    zone_rim = _box(CID_RED_ZONE, 0, 280, 1279, 670, 0.92)
     cmd = ctrl.step(1.60, [zone_rim], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=1.60)
     assert ctrl.phase == "RAMP_PUSH"
 
@@ -358,10 +361,10 @@ def test_ramp_push_rolling_vs_standing_and_rim_floor_and_full_delivery(tmp_path:
     # UNLOAD -> RETREAT (-11200 PWM) -> verify green in LEFT bay (even with div_xy=None fallback!)
     cmd = ctrl.step(2.10, [], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.10)
     assert ctrl.phase == "RETREAT" and cmd.speed_pwm == RETREAT_PWM <= -11000
-    zone_view = _box(CID_RED_ZONE, 320, 220, 960, 460, 0.92, div_xy=None)
-    green_in_left = _box(CID_ORDINARY, 410, 280, 520, 380, 0.88)
+    zone_view = _box(CID_RED_ZONE, 320, 180, 960, 320, 0.92, div_xy=None)
+    green_in_left = _box(CID_ORDINARY, 430, 215, 475, 262, 0.88)
     ctrl.step(2.55, [zone_view, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.55)
-    zone_far = _box(CID_RED_ZONE, 350, 215, 930, 440, 0.92, div_xy=None)  # reversing -> zone shrinks
+    zone_far = _box(CID_RED_ZONE, 335, 178, 945, 311, 0.92, div_xy=None)  # reversing -> zone shrinks
     ctrl.step(2.65, [zone_far, green_in_left], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.65)
     assert ctrl.drop_verified is True
 
@@ -413,8 +416,8 @@ def test_edge_sight_updates_home_yaw_and_blue_casualty_right_bay(tmp_path: Path)
     # Standing commit with casualty (cid=2) uses gentler CASUALTY_RAMP_STAND_S and CASUALTY_RAMP_PWM
     _jump(ctrl, "DELIVER", "APPROACH_ZONE", 2.0, 8.0)
     ctrl.fwd_t0 = None
-    # Right bay centered near 640: div_x=480, x2=800 -> right bay center = 640
-    blue_commit = _box(CID_BLUE_ZONE, 220, 240, 800, 490, 0.92, div_xy=(480, 360))
+    # Left edge cropped by frame; right bay centered at 640
+    blue_commit = _box(CID_BLUE_ZONE, 0, 240, 936, 490, 0.92, div_xy=(344, 360))
     cmd_cas = ctrl.step(2.2, [blue_commit], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=2.2)
     assert ctrl.phase == "RAMP_PUSH"
     assert ctrl.active_ramp_push_s == pytest.approx(CASUALTY_RAMP_STAND_S)
@@ -423,12 +426,12 @@ def test_edge_sight_updates_home_yaw_and_blue_casualty_right_bay(tmp_path: Path)
     # Retreat verifies casualty in RIGHT bay of blue safe zone (not left bay!)
     _jump(ctrl, "DELIVER", "RETREAT", 3.0, 4.05)
     ctrl.retreat_yaw = 0.0
-    blue_view = _box(CID_BLUE_ZONE, 300, 220, 980, 460, 0.92, div_xy=(640, 340))
-    orange_in_right = _box(CID_CASUALTY, 740, 280, 880, 380, 0.88)
+    blue_view = _box(CID_BLUE_ZONE, 300, 185, 980, 332, 0.92, div_xy=(640, 260))
+    orange_in_right = _box(CID_CASUALTY, 770, 225, 860, 280, 0.88)
     ctrl.step(3.50, [blue_view, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=3.50)
     ctrl.step(3.60, [blue_view, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=3.60)
     assert ctrl.drop_verified is True
-    blue_far = _box(CID_BLUE_ZONE, 330, 215, 950, 430, 0.92, div_xy=(640, 330))
+    blue_far = _box(CID_BLUE_ZONE, 320, 182, 960, 320, 0.92, div_xy=(640, 255))
     ctrl.step(4.10, [blue_far, orange_in_right], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=4.10)
     assert ctrl.phase == "UTURN"
     ctrl.step(4.50, [], mcu_yaw_deg=174.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="blue", frame_t=4.50)
@@ -449,7 +452,7 @@ def test_departure_zone_rejected_and_ram_abort_does_not_burn_count(tmp_path: Pat
     assert detect_safe_zones_geo(img_white_mat) == []
     assert reclassify_zone_by_color(img_white_mat, _box(CID_RED_ZONE, 380, 260, 740, 460), expected_cid=CID_RED_ZONE) is None
 
-    # 2. Aborted ram_zone_guard does NOT consume ram_count and turns away (+45 deg) instead of looping
+    # 2. Aborted ram_zone_guard does NOT consume ram_count and grabs loose blocks in place instead of looping
     ctrl = Stage2Controller(log_dir=tmp_path)
     red_far = _box(CID_RED_ZONE, 480, 180, 800, 250, 0.90)
     pile_blob = {"x1": 480, "y1": 340, "x2": 780, "y2": 490, "cx": 630.0, "cy": 415.0, "area": 42000}
@@ -461,12 +464,15 @@ def test_departure_zone_rejected_and_ram_abort_does_not_burn_count(tmp_path: Pat
     assert ctrl.state == "RAM" and ctrl.phase == "CHARGE"
     assert ctrl.ram_count == 0  # not incremented until charge actually finishes
 
-    # Real near safe zone (y2=360 >= 315) aborts into flank turn WITHOUT incrementing ram_count
+    # Real near safe zone (y2=360 >= 315) aborts in place WITHOUT incrementing ram_count
     red_near = _box(CID_RED_ZONE, 420, 200, 860, 360, 0.90)
     cmd = ctrl.step(1.45, [red_near], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=[pile_blob])
-    assert ctrl.state == "SCAN" and ctrl.phase == "TURN" and ctrl.reason == "ram_zone_guard"
-    assert cmd.mode == CTRL_MODE_TURN_YAW
+    assert ctrl.state == "SCAN" and ctrl.reason == "ram_zone_guard" and cmd.speed_pwm == 0
     assert ctrl.ram_count == 0
+    # 同一方位的大堆暂不再撞，改抓画面里的零散绿块
+    loose = _box(CID_ORDINARY, 220, 330, 280, 390)
+    ctrl.step(1.50, [red_far, loose], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=[pile_blob])
+    assert ctrl.state == "APPROACH" and ctrl.target["cid"] == CID_ORDINARY
 
     # 3. Single-block-first: isolated green preferred over crowded green; 3-block clump rejected
     g_crowded = _box(CID_ORDINARY, 560, 380, 620, 440)

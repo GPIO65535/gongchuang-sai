@@ -343,6 +343,8 @@ class Stage2App:
                         mcu_pitch_deg=telem.pitch_deg,
                         serial_err=self._link_error(telem, now),
                         cam_err=self.source.camera.cam_err,
+                        wheel_pwm=telem.wheel_pwm,
+                        wheel_t=telem.last_status_t,
                     )
                     self._send_stage2_cmd(cmd)
                     self._arm_deadline_timer(now, cmd)

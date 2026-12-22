@@ -65,6 +65,13 @@ HIGH_CAM_HORIZON_Y2 = 145
 GROUND_HORIZON_Y = 120.0
 FOCAL_PX = 880.0
 
+# 安全区完整框的 宽/(y2-120)：2026-12-22 实车日志稳定在 3.1~3.3，只框到半个舱时为 1.0~2.0
+ZONE_FULL_RATIO = 3.2
+ZONE_PARTIAL_RATIO = 2.3       # 低于此值且没有被画面切掉，视为只看到半个舱
+ZONE_MERGE_MAX_RATIO = 3.9     # 合并后仍不超过此值，才可能是同一个安全区
+OBLIQUE_CHECK_DEG = 3.0        # 航向偏离正面超过此值时，入舱确认改用地面几何复核
+BLACK_MAX_WIDTH_RATIO = 3.0    # 黑块宽度与单块宽度之比：实车真黑块 <=1.4，场外背景误检 >=5.7
+
 # 大堆判据：把连通区域按颜色拆开，用面积折算“相当于几块”，与 YOLO 框数无关。
 # 橙块是 2:1 长方体，横放时按 2 倍单块面积折算，避免把 1~2 块零散橙块当成大堆。
 PILE_MIN_BLOCKS = 2.7          # 折算块数下限：1~2 块不撞，3 块及以上才撞（需实车复核）
@@ -307,6 +314,117 @@ def compute_safe_zone_aim_x(
     return (x1 + 0.73 * w) if int(carrying_cid) == CID_CASUALTY else (x1 + 0.27 * w)
 
 
+def zone_full_width(zone: Mapping[str, Any]) -> float:
+    """按前沿所在的深度估算完整安全区应有的像素宽度。"""
+    return ZONE_FULL_RATIO * max(1.0, float(zone["y2"]) - GROUND_HORIZON_Y)
+
+
+def zone_is_partial(zone: Mapping[str, Any], *, frame_w: int = 1280) -> bool:
+    """框明显窄于完整安全区、又没有被画面左右边缘切掉，说明只框到了一部分。"""
+    x1, x2, y2 = float(zone["x1"]), float(zone["x2"]), float(zone["y2"])
+    if x1 <= 4.0 or x2 >= float(frame_w - 4) or y2 >= 700.0:
+        return False
+    return (x2 - x1) < ZONE_PARTIAL_RATIO * (y2 - GROUND_HORIZON_Y)
+
+
+def resolve_partial_zone(zone: Mapping[str, Any], center_x: float | None) -> dict | None:
+    """已知安全区中心大致在 center_x 时，判断半个框是左舱还是右舱，并补全成完整安全区。
+
+    返回的框带有 half（"left"/"right"）和 visible_x（真正看到的范围）；两种解释差不多可信时返回 None。
+    """
+    if center_x is None:
+        return None
+    x1, x2, full_w = float(zone["x1"]), float(zone["x2"]), zone_full_width(zone)
+    left_err = abs(x1 + 0.5 * full_w - float(center_x))    # 假设看到的是左舱
+    right_err = abs(x2 - 0.5 * full_w - float(center_x))   # 假设看到的是右舱
+    if min(left_err, right_err) > 0.30 * full_w or abs(left_err - right_err) < 0.10 * full_w:
+        return None
+    out = dict(zone)
+    out["visible_x"] = (x1, x2)
+    if left_err < right_err:
+        out["half"], out["x2"] = "left", int(round(x1 + full_w))
+    else:
+        out["half"], out["x1"] = "right", int(round(x2 - full_w))
+    out["div_xy"] = (
+        int(round(0.5 * (out["x1"] + out["x2"]))),
+        int(round(0.5 * (float(zone["y1"]) + float(zone["y2"])))),
+    )
+    return out
+
+
+def merge_zone_fragments(dets: list[dict], raw_frame: np.ndarray | None = None) -> list[dict]:
+    """把同一安全区被中隔板或前方物块拆开的多个框合并成一个。
+
+    只合并同色、深度相近、中间空隙不大，且合并后不超过一个安全区应有宽度的框。
+    """
+    out = [d for d in dets if int(d["cid"]) not in ZONE_CIDS]
+    for cid in ZONE_CIDS:
+        zones = sorted((dict(d) for d in dets if int(d["cid"]) == cid), key=lambda d: int(d["x1"]))
+        merged = True
+        while merged and len(zones) > 1:
+            merged = False
+            for i in range(len(zones)):
+                for j in range(i + 1, len(zones)):
+                    joined = _join_zone_pair(zones[i], zones[j], raw_frame)
+                    if joined is not None:
+                        zones = [z for k, z in enumerate(zones) if k not in (i, j)] + [joined]
+                        merged = True
+                        break
+                if merged:
+                    break
+        out.extend(zones)
+    return out
+
+
+def _join_zone_pair(a: dict, b: dict, raw_frame: np.ndarray | None) -> dict | None:
+    if int(a["x1"]) > int(b["x1"]):
+        a, b = b, a
+    x1, x2 = min(int(a["x1"]), int(b["x1"])), max(int(a["x2"]), int(b["x2"]))
+    y1, y2 = min(int(a["y1"]), int(b["y1"])), max(int(a["y2"]), int(b["y2"]))
+    depth = max(1.0, y2 - GROUND_HORIZON_Y)
+    width, gap = float(x2 - x1), float(int(b["x1"]) - int(a["x2"]))
+    if width > ZONE_MERGE_MAX_RATIO * depth or gap > 0.40 * width:
+        return None
+    # 斜着看时近端那一半的前沿更低，允许有差别，但差太多就不是同一个安全区
+    if abs(int(a["y2"]) - int(b["y2"])) > 0.40 * depth:
+        return None
+
+    wide = max(a, b, key=lambda d: int(d["x2"]) - int(d["x1"]))
+    out = dict(max(a, b, key=lambda d: float(d.get("score") or 0.0)))
+    out.update(x1=x1, y1=y1, x2=x2, y2=y2, div_xy=None, source="merged")
+
+    # 半个框里估出的“隔板”没有意义；只有本来就接近完整的框，隔板位置才保留
+    div = wide.get("div_xy")
+    if (
+        div is not None
+        and int(wide["x2"]) - int(wide["x1"]) >= 0.80 * width
+        and _is_valid_div_x(float(x1), float(x2), float(div[0]))
+    ):
+        out["div_xy"] = tuple(div)
+    if out["div_xy"] is None and raw_frame is not None:
+        out["div_xy"] = _estimate_divider_in_box(raw_frame, x1, y1, x2, y2)
+    if out["div_xy"] is None and gap >= 0.0:
+        mid = 0.5 * (int(a["x2"]) + int(b["x1"]))
+        if _is_valid_div_x(float(x1), float(x2), mid):
+            out["div_xy"] = (int(round(mid)), int(round(0.5 * (y1 + y2))))
+    return out
+
+
+def _estimate_divider_in_box(
+    raw_frame: np.ndarray, x1: int, y1: int, x2: int, y2: int
+) -> tuple[int, int] | None:
+    """在框中部 [0.35, 0.65] 的范围内寻找黑色中隔板。"""
+    bw, bh = x2 - x1, y2 - y1
+    ix1 = x1 + int(math.floor(bw * DIV_X_MIN_FRAC))
+    ix2 = x1 + int(math.ceil(bw * DIV_X_MAX_FRAC))
+    iy1 = y1 + int(bh * 0.25)
+    iy2 = y1 + int(bh * 0.78)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return None
+    sub_hsv = cv2.cvtColor(raw_frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
+    return estimate_zone_divider(sub_hsv, ix1, iy1, x1, x2, y1, y2)
+
+
 def reached_zone_rim(
     dets: list[dict], home_cid: int, entry_zone: Mapping[str, Any]
 ) -> bool:
@@ -361,6 +479,8 @@ def item_in_target_bay(
     z = max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))
     if int(z["y2"]) >= 715:
         return False
+    if zone_is_partial(z, frame_w=frame_w) and z.get("half") is None:
+        return False    # 只看到半个舱又分不清左右，不能确认
 
     x1, y1, x2, y2 = float(z["x1"]), float(z["y1"]), float(z["x2"]), float(z["y2"])
     w, h = x2 - x1, y2 - y1
@@ -380,6 +500,13 @@ def item_in_target_bay(
 
     if bay_left <= 4.0 or bay_right >= float(frame_w - 4):
         return False
+
+    if z.get("half") is not None:
+        # 半个舱：物块必须落在真正看到的那一半里，被挡住的一半只是推算，不能用来确认
+        vis_left, vis_right = z["visible_x"]
+        bay_left, bay_right = max(bay_left, float(vis_left)), min(bay_right, float(vis_right))
+        if bay_right - bay_left < 0.25 * w:
+            return False
 
     margin_x = 0.05 * w
     # Reject if any hazard ended up inside the target bay
@@ -401,9 +528,44 @@ def item_in_target_bay(
             bay_left + margin_x < float(d["x1"])
             and float(d["x2"]) < bay_right - margin_x
             and (y1 + 0.08 * h) < float(d["y2"]) < (rim_y - max(0.08 * h, 0.45 * dh))
+            and _inside_bay_when_oblique(z, d, want_cid, off_axis_deg, frame_w=frame_w)
         ):
             return True
     return False
+
+
+def _inside_bay_when_oblique(
+    zone: Mapping[str, Any], item: Mapping[str, Any], cid: int, off_axis_deg: float, *, frame_w: int = 1280
+) -> bool:
+    """斜看安全区时，在地面坐标里复核物块是否真的在目标舱内（只收紧，不放宽）。
+
+    斜看时安全区是斜的，外接矩形会包进紧挨侧边的空地。这里由下沿（近端前角）和远端侧边（远端前角）
+    还原前沿线，再量物块沿前沿的位置和越过前沿的深度。长度单位取 1/(y-地平线)，单块宽为 0.27/FOCAL_PX。
+    """
+    if abs(off_axis_deg) < OBLIQUE_CHECK_DEG:
+        return True
+    theta = math.radians(min(60.0, abs(float(off_axis_deg))))
+    # 朝左偏时右侧离车近、左侧为远端；朝右偏时相反
+    far_x = float(zone["x1"]) if off_axis_deg > 0 else float(zone["x2"])
+    if zone.get("half") is None and (far_x <= 4.0 or far_x >= float(frame_w - 4)):
+        return False    # 远端侧边被画面切掉，无法还原
+    side = -1.0 if off_axis_deg > 0 else 1.0   # 从近端指向远端的横向（右为正）
+    width, cube = ZONE_FULL_RATIO / FOCAL_PX, 0.27 / FOCAL_PX
+
+    far_fwd = 1.0 / max(1.0, float(zone["y2"]) - GROUND_HORIZON_Y) + width * math.sin(theta)
+    far_lat = far_fwd * (far_x - 0.5 * frame_w) / FOCAL_PX
+    fwd = 1.0 / max(1.0, float(item["y2"]) - GROUND_HORIZON_Y)
+    lat = fwd * (bbox_center(item)[0] - 0.5 * frame_w) / FOCAL_PX
+    d_fwd, d_lat = far_fwd - fwd, side * (far_lat - lat)
+    from_far = d_fwd * math.sin(theta) + d_lat * math.cos(theta)    # 沿前沿到远端侧边的距离
+    depth = d_lat * math.sin(theta) - d_fwd * math.cos(theta)       # 越过前沿的深度
+    if depth < 0.3 * cube:
+        return False
+    margin = 0.06 * width
+    target_is_far = (int(cid) != CID_CASUALTY) == (off_axis_deg > 0)
+    if target_is_far:
+        return margin < from_far < 0.5 * width - margin
+    return 0.5 * width + margin < from_far < width - margin
 
 
 def obstacle_intersects_corridor(
@@ -646,13 +808,7 @@ def reclassify_zone_by_color(
             out["div_xy"] = None
 
     if out.get("div_xy") is None:
-        ix1 = x1 + int(math.floor(bw * DIV_X_MIN_FRAC))
-        ix2 = x1 + int(math.ceil(bw * DIV_X_MAX_FRAC))
-        iy1 = y1 + int(bh * 0.25)
-        iy2 = y1 + int(bh * 0.78)
-        if ix2 > ix1 and iy2 > iy1:
-            sub_hsv = cv2.cvtColor(raw_frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
-            out["div_xy"] = estimate_zone_divider(sub_hsv, ix1, iy1, x1, x2, y1, y2)
+        out["div_xy"] = _estimate_divider_in_box(raw_frame, x1, y1, x2, y2)
     return out
 
 
@@ -738,13 +894,7 @@ def detect_safe_zones_geo(frame: np.ndarray) -> list[dict]:
             continue
 
         # Estimate divider on full-res interior strictly within [0.35, 0.65] of width
-        ix1 = zx1 + int(math.floor((zx2 - zx1) * DIV_X_MIN_FRAC))
-        ix2 = zx1 + int(math.ceil((zx2 - zx1) * DIV_X_MAX_FRAC))
-        iy1 = zy1 + int((zy2 - zy1) * 0.25)
-        iy2 = zy1 + int((zy2 - zy1) * 0.78)
-        if ix2 > ix1 and iy2 > iy1:
-            sub_hsv = cv2.cvtColor(frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
-            cand["div_xy"] = estimate_zone_divider(sub_hsv, ix1, iy1, zx1, zx2, zy1, zy2)
+        cand["div_xy"] = _estimate_divider_in_box(frame, zx1, zy1, zx2, zy2)
         out.append(cand)
     return out
 
@@ -999,6 +1149,10 @@ def _filter_high_cam_dets(
             y1, y2 = int(d["y1"]), int(d["y2"])
             if y2 <= HIGH_CAM_HORIZON_Y2 or (y1 <= 10 and y2 <= 165):
                 continue
+            # 场外深色背景会被误认成很宽的黑块；同一深度的真黑块不可能宽这么多
+            single_w = 0.27 * (y2 - GROUND_HORIZON_Y)
+            if cid == CID_CORE and int(d["x2"]) - int(d["x1"]) > BLACK_MAX_WIDTH_RATIO * single_w:
+                continue
             if not plow_closed and cid in (CID_ORDINARY, CID_CORE, CID_CASUALTY):
                 cx, cy = bbox_center(d)
                 if point_in_polygon(cx, cy, GRAY_HIGH_MASK):
@@ -1069,13 +1223,20 @@ class VisionPipeline:
                     if int(yz["cid"]) == int(gz["cid"]) and bbox_iou(gz, yz) >= 0.25:
                         matched = yz
                         break
-                if matched is not None:
-                    if gz.get("div_xy") is not None:
-                        matched["div_xy"] = gz["div_xy"]
-                else:
+                if matched is None:
                     dets.append(gz)
+                    continue
+                if int(gz["x2"]) - int(gz["x1"]) > 1.25 * (int(matched["x2"]) - int(matched["x1"])):
+                    # YOLO 只框到半个舱而几何框更完整：以几何框为准
+                    for key in ("x1", "y1", "x2", "y2", "div_xy"):
+                        matched[key] = gz[key]
+                elif gz.get("div_xy") is not None and _is_valid_div_x(
+                    float(matched["x1"]), float(matched["x2"]), float(gz["div_xy"][0])
+                ):
+                    matched["div_xy"] = gz["div_xy"]
 
-        dets = dedup_same_class_items(dedup_cross_class_zones(dets))
+        dets = merge_zone_fragments(dedup_cross_class_zones(dets), raw_frame)
+        dets = dedup_same_class_items(dets)
         dets = _filter_high_cam_dets(raw_frame, dets, plow_closed=plow_closed)
 
         cv_blobs = (

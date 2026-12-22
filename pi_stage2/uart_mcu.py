@@ -45,7 +45,7 @@ RX_ERRORS_BEFORE_REOPEN = 3   # 连续读失败这么多次才判定设备已掉
 
 RE_S1_STATUS = re.compile(
     r"\[S1\] t=(\d+) z=(\d+) st=(\w+) flt=(\d+) ph=(\d+) yaw10=(-?\d+) tgt10=(-?\d+)"
-    r"(?: dps10=(-?\d+) r10=(-?\d+) p10=(-?\d+))?"
+    r"(?: dps10=(-?\d+) r10=(-?\d+) p10=(-?\d+)(?: L=(-?\d+) R=(-?\d+))?)?"
 )
 
 
@@ -209,6 +209,7 @@ class McuTelemetry:
     yaw_rate_dps: float = 0.0
     roll_deg: float = 0.0
     pitch_deg: float = 0.0
+    wheel_pwm: tuple[int, int] | None = None   # 固件实际输出的左、右轮 PWM
     last_rx_t: float = 0.0
     last_status_t: float | None = None   # 最近一条 [S1] 状态行的时间；从未收到则为 None
     rx_bytes: int = 0
@@ -273,6 +274,7 @@ class UartMcu:
         self._yaw_rate_dps = 0.0
         self._roll_deg = 0.0
         self._pitch_deg = 0.0
+        self._wheel_pwm: tuple[int, int] | None = None
         self._last_rx_t = 0.0
         self._last_status_t: float | None = None
         self._rx_bytes = 0
@@ -316,6 +318,7 @@ class UartMcu:
                 yaw_rate_dps=self._yaw_rate_dps,
                 roll_deg=self._roll_deg,
                 pitch_deg=self._pitch_deg,
+                wheel_pwm=self._wheel_pwm,
                 last_rx_t=self._last_rx_t,
                 last_status_t=self._last_status_t,
                 rx_bytes=self._rx_bytes,
@@ -453,6 +456,8 @@ class UartMcu:
                     self._yaw_rate_dps = int(m.group(8)) * 0.1
                     self._roll_deg = int(m.group(9)) * 0.1
                     self._pitch_deg = int(m.group(10)) * 0.1
+                if m.group(11) is not None:
+                    self._wheel_pwm = (int(m.group(11)), int(m.group(12)))
                 snap = self.telemetry()
                 status_cb = self._on_status
 
