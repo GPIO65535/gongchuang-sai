@@ -39,6 +39,8 @@ Thumbs.db
 *.exe
 __pycache__/
 *.py[cod]
+.pytest_cache/
+/runs/
 /tests/cubemx-*.txt
 /tests/board-migration.diff
 

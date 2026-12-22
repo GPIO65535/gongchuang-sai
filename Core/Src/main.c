@@ -19,11 +19,16 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "tim.h"
+#include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "IMU.h"
+#include "Motor.h"
 #include "Servo.h"
+#include "Stage1Nav.h"
+#include "Stage1Vision.h"
 
 /* USER CODE END Includes */
 
@@ -34,7 +39,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SERVO_TEST_HOLD_MS 1000U
+#define GC_APP_MODE_DIR_CALIB   1
+#define GC_APP_MODE_STAGE1_NAV  2
+
+/*
+ * DIR_CALIB passed on real chassis (2026-11-25 18:05, M1..M4 = +1,+1,-1,-1 @ 2 kHz).
+ * Active mode is now Stage 1 navigation state machine (K2 selects zone 1..4, K1 starts,
+ * K2 stops in motion).
+ */
+#define GC_APP_MODE             GC_APP_MODE_STAGE1_NAV
 
 /* USER CODE END PD */
 
@@ -46,6 +59,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+static volatile uint8_t s_motors_ready = 0U;
 
 /* USER CODE END PV */
 
@@ -91,17 +105,56 @@ int main(void)
 
   /* USER CODE END SysInit */
 
-  /* PB8: TIM16_CH1, PB9: TIM17_CH1; both use 50 Hz servo PWM. */
+  /* Initialize only the peripherals needed by the active Stage 1 mode. */
   MX_GPIO_Init();
-  MX_TIM16_Init();
+  MX_TIM4_Init();
+  MX_TIM5_Init();
+  MX_TIM12_Init();
+  MX_TIM15_Init();
+#if (GC_APP_MODE == GC_APP_MODE_STAGE1_NAV)
+#if STAGE1_USE_PLOW_SERVO
   MX_TIM17_Init();
+#endif
+#if STAGE1_USE_CAM_SERVO
+  MX_TIM16_Init();
+#endif
+#if STAGE1_USE_IMU
+  MX_UART4_Init();
+#endif
+#if STAGE1_USE_DEBUG_UART || STAGE1_USE_VISION
+  MX_USART1_UART_Init();
+#endif
+#endif
   /* USER CODE BEGIN 2 */
-  /* Set the center pulse (1500 us) before enabling PWM output. */
-  Servo_Control(90.0f);
-  Servo2_Control(90.0f);
-  Servo_Start();
+  Motor_Start();
+  s_motors_ready = 1U;
+#if (GC_APP_MODE == GC_APP_MODE_DIR_CALIB)
+  Stage1_RunDirCalibrationOnce();
+#elif (GC_APP_MODE == GC_APP_MODE_STAGE1_NAV)
+#if STAGE1_USE_PLOW_SERVO
   Servo2_Start();
-  HAL_Delay(SERVO_TEST_HOLD_MS);
+  Servo2_Control((float)STAGE1_PLOW_INIT_DEG);
+#endif
+#if STAGE1_USE_CAM_SERVO && (STAGE1_CAM_INIT_DEG <= 180U)
+  Servo_Start();
+  Servo_Control((float)STAGE1_CAM_INIT_DEG);
+#endif
+#if STAGE1_USE_IMU
+  if (IMU_Init(&huart4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#endif
+#if STAGE1_USE_VISION
+  if (Stage1Vision_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#endif
+  Stage1_Init(NULL);
+#else
+#error "Unsupported GC_APP_MODE"
+#endif
 
   /* USER CODE END 2 */
 
@@ -112,32 +165,11 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Test servo 1 while servo 2 holds the center position. */
-    Servo_Control(45.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo_Control(90.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo_Control(135.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo_Control(90.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    /* Test servo 2 while servo 1 holds the center position. */
-    Servo2_Control(45.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo2_Control(90.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo2_Control(135.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
-    Servo2_Control(90.0f);
-    HAL_Delay(SERVO_TEST_HOLD_MS);
-
+#if (GC_APP_MODE == GC_APP_MODE_DIR_CALIB)
+    /* Single-shot calibration completed in Stage1_RunDirCalibrationOnce(); hold stopped. */
+#elif (GC_APP_MODE == GC_APP_MODE_STAGE1_NAV)
+    Stage1_Step(HAL_GetTick());
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -262,7 +294,11 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
+  /* Stop motors if PWM timers and GPIO have already been initialized. */
+  if (s_motors_ready != 0U)
+  {
+    Stage1_StopAllMotors();
+  }
   __disable_irq();
   while (1)
   {

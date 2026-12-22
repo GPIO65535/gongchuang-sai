@@ -1,0 +1,1034 @@
+"""Vision post-processing pipeline for gray-plow competition robot (1280x720).
+
+Design principles:
+  - Gray plow ONLY: all legacy orange plow masks, cutouts, and low_cv black detection removed.
+  - High-cam (U7=105 deg): v3 YOLO + purple-rim geometric safe-zone fusion + robust divider
+    `div_xy` strictly constrained to horizontal [0.35, 0.65] of safe-zone width + CV big-pile
+    connected-component detector + Stage-1 center-material cluster.
+  - Low-cam (U7=160 deg): v3 YOLO primary (ZERO low_cv black/orange synthesis to avoid green
+    shadow false positives) + GRAY_OPEN / GRAY_CLOSED polygon pocket checks.
+  - Field-map bay geometry (180-deg symmetric for both red & blue alliances):
+      Facing own safe zone -> LEFT bay = supplies (0: green, 1: black),
+                              RIGHT bay = casualty (2: orange, single only).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping
+
+import cv2
+import numpy as np
+
+from .uart_mcu import wrap_yaw_deg
+
+# Class IDs matching ~/classes.txt
+CID_ORDINARY = 0   # green -> own LEFT bay (supply zone; must deliver >=1 first)
+CID_CORE = 1       # black -> own LEFT bay (supply zone)
+CID_CASUALTY = 2   # orange -> own RIGHT bay (casualty zone; single only)
+CID_HAZARD = 3     # light blue -> NEVER grab or push into any safe zone
+CID_RED_ZONE = 4   # red safe zone
+CID_BLUE_ZONE = 5  # blue safe zone
+
+ITEM_CIDS = (CID_ORDINARY, CID_CORE, CID_CASUALTY, CID_HAZARD)
+SUPPLY_CIDS = (CID_ORDINARY, CID_CORE)
+ZONE_CIDS = (CID_RED_ZONE, CID_BLUE_ZONE)
+
+# Calibrated 1280x720 gray-plow geometry (U7/U8 = 105/63, 160/63, 160/92)
+GRAY_HIGH_MASK = ((448, 719), (646, 568), (836, 719))
+GRAY_OPEN = (
+    (178, 0),
+    (1092, 0),
+    (1173, 80),
+    (1241, 240),
+    (1236, 676),
+    (37, 676),
+    (26, 240),
+    (96, 80),
+)
+GRAY_CLOSED = (
+    (258, 676),
+    (302, 310),
+    (650, 100),
+    (998, 310),
+    (1074, 676),
+)
+GRAY_TOOTH_LEFT = 269
+GRAY_TOOTH_RIGHT = 1066
+
+# Divider horizontal constraint (strictly prevents drifting to left/right rims)
+DIV_X_MIN_FRAC = 0.35
+DIV_X_MAX_FRAC = 0.65
+HIGH_CAM_HORIZON_Y2 = 145
+
+# Low-cam pocket capture thresholds (gray plow, U7=160 deg)
+GRAB_OPEN_CY_MIN = 260
+GRAB_OPEN_Y2_MIN = 360
+
+
+@dataclass(frozen=True)
+class VisionFrame:
+    """Processed detections and optional CV pile blobs for one frame."""
+
+    frame_id: int
+    frame_t: float
+    low_cam: bool
+    dets: list[dict]
+    cv_blobs: list[dict]
+    stage1_cluster: dict | None
+
+
+def bbox_center(box: Mapping[str, Any]) -> tuple[float, float]:
+    return (
+        0.5 * (float(box["x1"]) + float(box["x2"])),
+        0.5 * (float(box["y1"]) + float(box["y2"])),
+    )
+
+
+def bbox_center_distance(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    ax, ay = bbox_center(a)
+    bx, by = bbox_center(b)
+    return math.hypot(ax - bx, ay - by)
+
+
+def bbox_iou(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    x1 = max(float(a["x1"]), float(b["x1"]))
+    y1 = max(float(a["y1"]), float(b["y1"]))
+    x2 = min(float(a["x2"]), float(b["x2"]))
+    y2 = min(float(a["y2"]), float(b["y2"]))
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a["x2"]) - float(a["x1"])) * max(0.0, float(a["y2"]) - float(a["y1"]))
+    area_b = max(0.0, float(b["x2"]) - float(b["x1"])) * max(0.0, float(b["y2"]) - float(b["y1"]))
+    denom = area_a + area_b - inter
+    return (inter / denom) if denom > 0.0 else 0.0
+
+
+def box_gap(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    width = max(1.0, min(float(a["x2"]) - float(a["x1"]), float(b["x2"]) - float(b["x1"])))
+    gx = max(float(a["x1"]), float(b["x1"])) - min(float(a["x2"]), float(b["x2"]))
+    gy = max(float(a["y1"]), float(b["y1"])) - min(float(a["y2"]), float(b["y2"]))
+    return max(gx, gy) / width
+
+
+def point_in_polygon(cx: float, cy: float, poly: tuple[tuple[int, int], ...]) -> bool:
+    """Ray-casting point-in-polygon check."""
+    inside = False
+    n = len(poly)
+    x0, y0 = float(cx), float(cy)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if ((yi > y0) != (yj > y0)) and (
+            x0 < (xj - xi) * (y0 - yi) / ((yj - yi) + 1e-12) + xi
+        ):
+            inside = not inside
+        j = i
+    return inside
+
+
+def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:
+    """Check whether a low-cam (160 deg) YOLO detection lies inside the gray plow pocket.
+
+    Blue hazards (cid=3) use an extra-wide safety envelope so they can NEVER enter the box.
+    """
+    cid = int(det["cid"])
+    if cid not in ITEM_CIDS:
+        return False
+    x, y = bbox_center(det)
+    if cid == CID_HAZARD:
+        if float(det.get("score") or 1.0) < 0.25:
+            return False
+        if closed:
+            # Closed gate: reject ANY hazard inside or pressing against the gate
+            return point_in_polygon(x, y, GRAY_CLOSED) or (
+                220.0 <= x <= 1110.0 and y >= 140.0 and int(det["y2"]) >= 240
+            )
+        # Open gate: abort early as soon as any blue hazard nears the gate opening
+        return (
+            point_in_polygon(x, y, GRAY_OPEN)
+            and 180.0 <= x <= 1100.0
+            and int(det["y2"]) >= 180
+        )
+
+    poly = GRAY_CLOSED if closed else GRAY_OPEN
+    if not point_in_polygon(x, y, poly):
+        return False
+    if closed:
+        if y < 220.0 or int(det["y2"]) < 300:
+            return False
+        if cid == CID_CORE:
+            bw = int(det["x2"]) - int(det["x1"])
+            bh = int(det["y2"]) - int(det["y1"])
+            return 360.0 <= x <= 880.0 and bw >= 130 and bh >= 100
+        return True
+    # Open gray gate capture zone (strictly inside left/right teeth)
+    if not (GRAY_TOOTH_LEFT <= x <= GRAY_TOOTH_RIGHT):
+        return False
+    return (
+        340.0 <= x <= 940.0
+        and y >= GRAB_OPEN_CY_MIN
+        and int(det["y2"]) >= GRAB_OPEN_Y2_MIN
+        and (cid != CID_CORE or int(det["y2"]) < 620)
+    )
+
+
+def compute_home_zone_yaw(mcu_zone: int, alliance: str) -> float:
+    """IMU absolute heading facing own safe zone.
+
+    Field geometry:
+      - Zones 1 & 2 start facing South (yaw=0 -> blue safe zone, yaw=180 -> red safe zone)
+      - Zones 3 & 4 start facing North (yaw=0 -> red safe zone, yaw=180 -> blue safe zone)
+    """
+    is_red = alliance == "red"
+    if int(mcu_zone) in (3, 4):
+        return 0.0 if is_red else 180.0
+    return 180.0 if is_red else 0.0
+
+
+def expected_zone_cid_from_heading(
+    mcu_zone: int,
+    mcu_yaw_deg: float,
+    mcu_state: str,
+    max_half_angle_deg: float = 65.0,
+) -> int | None:
+    if mcu_state in ("WAIT_START", "UNKNOWN", "FAULT_STOP"):
+        return None
+    yaw = wrap_yaw_deg(mcu_yaw_deg)
+    red_yaw = compute_home_zone_yaw(mcu_zone, "red")
+    blue_yaw = compute_home_zone_yaw(mcu_zone, "blue")
+    if abs(wrap_yaw_deg(yaw - red_yaw)) <= max_half_angle_deg:
+        return CID_RED_ZONE
+    if abs(wrap_yaw_deg(yaw - blue_yaw)) <= max_half_angle_deg:
+        return CID_BLUE_ZONE
+    return None
+
+
+def _is_valid_div_x(x1: float, x2: float, div_x: float) -> bool:
+    w = x2 - x1
+    if w <= 1.0:
+        return False
+    return (x1 + DIV_X_MIN_FRAC * w) <= div_x <= (x1 + DIV_X_MAX_FRAC * w)
+
+
+def estimate_zone_divider(
+    hsv_roi: np.ndarray,
+    x_offset: int,
+    y_offset: int,
+    zone_x1: int,
+    zone_x2: int,
+    zone_y1: int,
+    zone_y2: int,
+) -> tuple[int, int] | None:
+    """Estimate black center divider strictly within horizontal [0.35, 0.65] of safe zone.
+
+    Uses vertical column support of dark neutral pixels so floor shadows or outer edges
+    cannot pull div_xy toward the left or right purple rim.
+    """
+    if hsv_roi.size == 0:
+        return None
+    rh, rw = hsv_roi.shape[:2]
+    if rw < 4 or rh < 4:
+        return None
+
+    dark = (hsv_roi[:, :, 1] <= 120) & (hsv_roi[:, :, 2] <= 65)
+    col_counts = dark.sum(axis=0)
+    total_dark = int(col_counts.sum())
+    peak = int(col_counts.max()) if col_counts.size else 0
+    if total_dark < 12 or peak < max(3, int(round(0.22 * rh))):
+        return None
+
+    strong_cols = col_counts >= max(3.0, 0.55 * float(peak))
+    ys, xs = np.nonzero(dark & strong_cols[np.newaxis, :])
+    if xs.size == 0:
+        return None
+    div_x = x_offset + float(xs.mean())
+    div_y = y_offset + float(ys.mean())
+    if not _is_valid_div_x(float(zone_x1), float(zone_x2), div_x):
+        return None
+    if not (zone_y1 < div_y < zone_y2):
+        return None
+    return int(round(div_x)), int(round(div_y))
+
+
+def safe_zone_bay_bounds(
+    zone_box: Mapping[str, Any], carrying_cid: int = CID_ORDINARY
+) -> tuple[float, float, float, bool]:
+    """Return (bay_left, bay_right, div_x, used_fallback) for the target compartment.
+
+    Field map rule (180-deg symmetric for both red & blue alliances when facing own zone):
+      - Supplies (0=ordinary_supply green, 1=core_supply black) -> LEFT bay  [x1, div_x]
+      - Casualty (2=casualty orange)                            -> RIGHT bay [div_x, x2]
+    """
+    x1 = float(zone_box["x1"])
+    x2 = float(zone_box["x2"])
+    div_xy = zone_box.get("div_xy")
+    used_fallback = True
+    div_x = 0.5 * (x1 + x2)
+    if div_xy is not None and len(div_xy) >= 1:
+        cand = float(div_xy[0])
+        if _is_valid_div_x(x1, x2, cand):
+            div_x = cand
+            used_fallback = False
+    if int(carrying_cid) == CID_CASUALTY:
+        return div_x, x2, div_x, used_fallback
+    return x1, div_x, div_x, used_fallback
+
+
+def compute_safe_zone_aim_x(zone_box: Mapping[str, Any], carrying_cid: int = CID_ORDINARY) -> float:
+    """Aim at the center of the target bay: LEFT for supplies (0/1), RIGHT for casualty (2)."""
+    x1 = float(zone_box["x1"])
+    x2 = float(zone_box["x2"])
+    w = max(1.0, x2 - x1)
+    bay_left, bay_right, _, used_fallback = safe_zone_bay_bounds(zone_box, carrying_cid)
+    if not used_fallback:
+        return 0.5 * (bay_left + bay_right)
+    # Slightly away from 50% center divider when falling back to geometry
+    return (x1 + 0.73 * w) if int(carrying_cid) == CID_CASUALTY else (x1 + 0.27 * w)
+
+
+def reached_zone_rim(
+    dets: list[dict], home_cid: int, entry_zone: Mapping[str, Any]
+) -> bool:
+    """Return True when the home safe zone has expanded right to the chassis front rim."""
+    if int(entry_zone["y2"]) >= 550:
+        return False
+    entry_w = int(entry_zone["x2"]) - int(entry_zone["x1"])
+    for z in dets:
+        if int(z["cid"]) != int(home_cid):
+            continue
+        zw = int(z["x2"]) - int(z["x1"])
+        zh = int(z["y2"]) - int(z["y1"])
+        if int(z["y2"]) >= 650 and int(z["x1"]) < 640 < int(z["x2"]) and zw >= entry_w and zh >= 100:
+            return True
+    return False
+
+
+def item_in_target_bay(
+    dets: list[dict],
+    home_cid: int,
+    carrying_cid: int,
+    *,
+    frame_w: int = 1280,
+) -> bool:
+    """Trustworthy verification that the delivered item sits inside the correct safe-zone bay.
+
+    - Uses measured `div_xy` when strictly within [0.35, 0.65] of safe-zone width.
+    - When `div_xy` is momentarily lost, falls back to geometric center (x1 + x2) / 2 ONLY if
+      the safe zone is uncropped on both horizontal edges and has valid aspect ratio (w >= 1.5*h).
+    - Supplies (0/1) must land in LEFT bay; casualty (2) must land in RIGHT bay.
+    - Rejects if a hazard (3) is also inside the same bay.
+    """
+    zones = [d for d in dets if int(d["cid"]) == int(home_cid)]
+    if not zones:
+        return False
+    z = max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))
+    if int(z["y2"]) >= 715:
+        return False
+
+    x1, y1, x2, y2 = float(z["x1"]), float(z["y1"]), float(z["x2"]), float(z["y2"])
+    w, h = x2 - x1, y2 - y1
+    if w < 120.0 or h < 45.0:
+        return False
+
+    bay_left, bay_right, _, used_fallback = safe_zone_bay_bounds(z, carrying_cid)
+    if used_fallback:
+        # Geometric-center fallback requires an uncropped, properly proportioned safe zone.
+        if x1 <= 4.0 or x2 >= float(frame_w - 4) or w < 1.50 * h:
+            return False
+    else:
+        div_xy = z.get("div_xy")
+        if div_xy is not None and len(div_xy) >= 2:
+            if not (y1 < float(div_xy[1]) < y2):
+                return False
+
+    if bay_left <= 4.0 or bay_right >= float(frame_w - 4):
+        return False
+
+    margin_x = 0.05 * w
+    # Reject if any hazard ended up inside the target bay
+    for d in dets:
+        if int(d["cid"]) == CID_HAZARD and float(d.get("score") or 0.0) >= 0.40:
+            hx, hy = bbox_center(d)
+            if bay_left <= hx <= bay_right and y1 <= float(d["y2"]) <= y2:
+                return False
+
+    want_cid = int(carrying_cid)
+    for d in dets:
+        if int(d["cid"]) != want_cid:
+            continue
+        if float(d.get("score") or 0.0) < 0.38:
+            continue
+        dh = float(d["y2"]) - float(d["y1"])
+        if (
+            bay_left + margin_x < float(d["x1"])
+            and float(d["x2"]) < bay_right - margin_x
+            and (y1 + 0.08 * h) < float(d["y2"]) < (y2 - max(0.08 * h, 0.45 * dh))
+        ):
+            return True
+    return False
+
+
+def obstacle_intersects_corridor(
+    target: Mapping[str, Any],
+    obstacle: Mapping[str, Any],
+    *,
+    frame_w: int = 1280,
+    frame_h: int = 720,
+    entry_half_w: int = 135,
+    target_margin_px: int = 55,
+    rear_pad_px: float | None = None,
+) -> bool:
+    """Ground-contact intersection test between obstacle box and forward push trapezoid."""
+    ox1, oy1 = float(obstacle["x1"]), float(obstacle["y1"])
+    ox2, oy2 = float(obstacle["x2"]), float(obstacle["y2"])
+    if ox2 < ox1 or oy2 < oy1:
+        return False
+
+    target_h = max(1.0, float(target["y2"]) - float(target["y1"]))
+    pad = min(20.0, max(10.0, 0.25 * target_h)) if rear_pad_px is None else float(rear_pad_px)
+    y_top = max(0.0, min(float(frame_h), float(target["y2"]) - pad))
+    y_bot = float(frame_h)
+    if oy2 < y_top or oy1 > y_bot:
+        return False
+
+    tx_left = max(0.0, min(float(frame_w), float(target["x1"]) - float(target_margin_px)))
+    tx_right = max(0.0, min(float(frame_w), float(target["x2"]) + float(target_margin_px)))
+    cx_mid = 0.5 * float(frame_w)
+    bx_left = max(0.0, min(float(frame_w), cx_mid - float(entry_half_w)))
+    bx_right = max(0.0, min(float(frame_w), cx_mid + float(entry_half_w)))
+
+    cy1 = max(oy1, y_top)
+    cy2 = min(oy2, y_bot)
+    if cy2 < cy1:
+        return False
+
+    def edges_at(y: float) -> tuple[float, float]:
+        if y_bot <= y_top:
+            return tx_left, tx_right
+        t = (y - y_top) / (y_bot - y_top)
+        return tx_left + t * (bx_left - tx_left), tx_right + t * (bx_right - tx_right)
+
+    left_top, right_top = edges_at(cy1)
+    left_bottom, right_bottom = edges_at(cy2)
+    start, end = 0.0, 1.0
+    for top_gap, bottom_gap in (
+        (ox2 - left_top, ox2 - left_bottom),
+        (right_top - ox1, right_bottom - ox1),
+    ):
+        if top_gap < 0.0 and bottom_gap < 0.0:
+            return False
+        if top_gap < 0.0:
+            start = max(start, -top_gap / (bottom_gap - top_gap))
+        elif bottom_gap < 0.0:
+            end = min(end, top_gap / (top_gap - bottom_gap))
+    return start <= end
+
+
+def dedup_same_class_items(
+    dets: list[dict], *, iou_thr: float = 0.45, contain_thr: float = 0.72
+) -> list[dict]:
+    """Suppress overlapping same-class duplicates (never suppresses cid=3 hazards)."""
+    zones = [d for d in dets if int(d["cid"]) not in ITEM_CIDS]
+    items = [d for d in dets if int(d["cid"]) in ITEM_CIDS]
+    items_sorted = sorted(
+        items,
+        key=lambda d: (
+            float(d.get("score", 0.0)),
+            (int(d["x2"]) - int(d["x1"])) * (int(d["y2"]) - int(d["y1"])),
+        ),
+        reverse=True,
+    )
+    kept: list[dict] = []
+    for cand in items_sorted:
+        if int(cand["cid"]) == CID_HAZARD:
+            kept.append(cand)
+            continue
+        c_area = max(1, (int(cand["x2"]) - int(cand["x1"])) * (int(cand["y2"]) - int(cand["y1"])))
+        suppressed = False
+        for k in kept:
+            if int(k["cid"]) != int(cand["cid"]):
+                continue
+            if bbox_iou(cand, k) >= iou_thr:
+                suppressed = True
+                break
+            ix1 = max(int(cand["x1"]), int(k["x1"]))
+            iy1 = max(int(cand["y1"]), int(k["y1"]))
+            ix2 = min(int(cand["x2"]), int(k["x2"]))
+            iy2 = min(int(cand["y2"]), int(k["y2"]))
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            k_area = max(1, (int(k["x2"]) - int(k["x1"])) * (int(k["y2"]) - int(k["y1"])))
+            if inter / float(min(c_area, k_area)) >= contain_thr:
+                suppressed = True
+                break
+        if not suppressed:
+            kept.append(cand)
+    return kept + zones
+
+
+def dedup_cross_class_zones(dets: list[dict], iou_thr: float = 0.35) -> list[dict]:
+    """Suppress overlapping red/blue safe-zone duplicates, preserving valid div_xy."""
+    non_zones = [d for d in dets if int(d["cid"]) not in ZONE_CIDS]
+    zones = [d for d in dets if int(d["cid"]) in ZONE_CIDS]
+    zones_sorted = sorted(
+        zones,
+        key=lambda d: (1 if d.get("source") == "geo" else 0, float(d.get("score", 0.0))),
+        reverse=True,
+    )
+    kept: list[dict] = []
+    for z in zones_sorted:
+        dup_of = None
+        for k in kept:
+            if bbox_iou(z, k) >= iou_thr:
+                dup_of = k
+                break
+        if dup_of is not None:
+            if dup_of.get("div_xy") is None and z.get("div_xy") is not None:
+                dup_of["div_xy"] = z["div_xy"]
+            continue
+        kept.append(z)
+    return non_zones + kept
+
+
+def _zone_color_metrics(raw_frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> dict[str, float]:
+    """Compute true-red, blue, purple-rim, magenta, and white-floor ratios for a candidate zone."""
+    roi = raw_frame[y1:y2, x1:x2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    full_area = float(max(1, H.size))
+
+    purp_full = float(np.count_nonzero((H >= 118) & (H <= 152) & (S >= 45) & (V >= 35))) / full_area
+
+    bh, bw = roi.shape[:2]
+    px = max(1, int(bw * 0.10))
+    py = max(1, int(bh * 0.16))
+    core = hsv[py : max(py + 1, bh - py), px : max(px + 1, bw - px)]
+    cH, cS, cV = core[:, :, 0], core[:, :, 1], core[:, :, 2]
+    core_area = float(max(1, cH.size))
+
+    # Strict true red (H<=7 or H>=173) excludes pink/magenta departure zones (H~150..172)
+    core_red = float(np.count_nonzero(((cH <= 7) | (cH >= 173)) & (cS >= 80) & (cV >= 45))) / core_area
+    core_blue = float(np.count_nonzero((cH >= 90) & (cH <= 112) & (cS >= 55) & (cV >= 50))) / core_area
+    core_mag = float(np.count_nonzero((cH >= 152) & (cH <= 172) & (cS >= 45) & (cV >= 45))) / core_area
+    core_white = float(np.count_nonzero((cS <= 45) & (cV >= 150))) / core_area
+
+    return {
+        "purp_full": purp_full,
+        "core_red": core_red,
+        "core_blue": core_blue,
+        "core_mag": core_mag,
+        "core_white": core_white,
+    }
+
+
+def is_valid_safe_zone(raw_frame: np.ndarray, det: dict) -> bool:
+    """Reject departure zones (white interior / pink-magenta border) and red floor lines."""
+    cid = int(det["cid"])
+    if cid not in ZONE_CIDS:
+        return True
+    fh, fw = raw_frame.shape[:2]
+    x1 = max(0, min(fw - 1, int(det["x1"])))
+    y1 = max(0, min(fh - 1, int(det["y1"])))
+    x2 = max(0, min(fw, int(det["x2"])))
+    y2 = max(0, min(fh, int(det["y2"])))
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 24 or bh < 12:
+        return False
+
+    m = _zone_color_metrics(raw_frame, x1, y1, x2, y2)
+    far = y2 < 270
+    if cid == CID_RED_ZONE:
+        # Departure zone on mat has white floor interior (>42% white) and ~0% true red
+        if m["core_white"] > 0.42 and m["core_red"] < 0.14:
+            return False
+        # Solid pink/magenta departure zone has magenta dominating true red
+        if m["core_mag"] > m["core_red"] * 1.15 and m["core_red"] < 0.14:
+            return False
+        min_red = 0.015 if far else 0.055
+        if m["core_red"] < min_red:
+            return False
+        # Must show either raised purple rim or strong zoomed-in solid red interior
+        if m["purp_full"] < 0.05 and m["core_red"] < 0.25:
+            return False
+        return True
+
+    # CID_BLUE_ZONE
+    if m["core_white"] > 0.45 and m["core_blue"] < 0.14:
+        return False
+    min_blue = 0.015 if far else 0.055
+    if m["core_blue"] < min_blue:
+        return False
+    if m["purp_full"] < 0.05 and m["core_blue"] < 0.25:
+        return False
+    return True
+
+
+def reclassify_zone_by_color(
+    raw_frame: np.ndarray,
+    det: dict,
+    *,
+    expected_cid: int | None = None,
+) -> dict | None:
+    """Validate red/blue safe-zone class via strict interior HSV ratios & estimate constrained div_xy.
+
+    Returns None if the candidate fails departure-zone / floor-line rejection.
+    """
+    if int(det["cid"]) not in ZONE_CIDS:
+        return det
+    fh, fw = raw_frame.shape[:2]
+    x1 = max(0, min(fw - 1, int(det["x1"])))
+    y1 = max(0, min(fh - 1, int(det["y1"])))
+    x2 = max(0, min(fw, int(det["x2"])))
+    y2 = max(0, min(fh, int(det["y2"])))
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 24 or bh < 12:
+        return None
+
+    m = _zone_color_metrics(raw_frame, x1, y1, x2, y2)
+    rr = m["core_red"]
+    br = m["core_blue"]
+
+    out = dict(det)
+    if br >= 0.015 and br > rr * 1.5:
+        out["cid"] = CID_BLUE_ZONE
+    elif rr >= 0.015 and rr > br * 1.5:
+        out["cid"] = CID_RED_ZONE
+
+    if expected_cid == CID_RED_ZONE and rr >= 0.015 and not (br >= 0.08 and br > rr * 3.0):
+        out["cid"] = CID_RED_ZONE
+    elif expected_cid == CID_BLUE_ZONE and br >= 0.015 and not (rr >= 0.08 and rr > br * 3.0):
+        out["cid"] = CID_BLUE_ZONE
+
+    if not is_valid_safe_zone(raw_frame, out):
+        return None
+
+    # Validate or re-estimate div_xy strictly inside [0.35, 0.65] horizontal window
+    existing_div = out.get("div_xy")
+    if existing_div is not None:
+        if len(existing_div) < 2 or not _is_valid_div_x(float(x1), float(x2), float(existing_div[0])):
+            out["div_xy"] = None
+
+    if out.get("div_xy") is None:
+        ix1 = x1 + int(math.floor(bw * DIV_X_MIN_FRAC))
+        ix2 = x1 + int(math.ceil(bw * DIV_X_MAX_FRAC))
+        iy1 = y1 + int(bh * 0.25)
+        iy2 = y1 + int(bh * 0.78)
+        if ix2 > ix1 and iy2 > iy1:
+            sub_hsv = cv2.cvtColor(raw_frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
+            out["div_xy"] = estimate_zone_divider(sub_hsv, ix1, iy1, x1, x2, y1, y2)
+    return out
+
+
+def detect_safe_zones_geo(frame: np.ndarray) -> list[dict]:
+    """Fast (~2ms) gray-plow purple-rim + red/blue interior safe-zone detector on 320x180."""
+    fh, fw = frame.shape[:2]
+    sw, sh = 320, 180
+    sx, sy = fw / float(sw), fh / float(sh)
+    small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+
+    horizon = int(sh * 0.18)
+    plow_mask = np.zeros((sh, sw), dtype=np.uint8)
+    pts = np.rint(np.array(GRAY_HIGH_MASK, dtype=np.float64) / (sx, sy)).astype(np.int32)
+    cv2.fillConvexPoly(plow_mask, pts, 255)
+
+    # Tighten purple Hue upper bound to 152 so pink/magenta departure zones (H~153..172) are excluded
+    purple = cv2.inRange(hsv, (118, 45, 35), (152, 255, 255))
+    purple[:horizon, :] = 0
+    purple[plow_mask > 0] = 0
+    closed = cv2.morphologyEx(
+        purple, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5))
+    )
+    closed = cv2.dilate(closed, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
+
+    # Strict true-red Hue [0..6] U [173..180] prevents magenta departure zones from matching red
+    red1 = cv2.inRange(hsv, (0, 80, 45), (6, 255, 255))
+    red2 = cv2.inRange(hsv, (173, 80, 45), (180, 255, 255))
+    red_m = cv2.bitwise_or(red1, red2)
+    red_m[plow_mask > 0] = 0
+    blue_m = cv2.inRange(hsv, (92, 60, 55), (110, 255, 255))
+    blue_m[plow_mask > 0] = 0
+
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out: list[dict] = []
+    for cnt in cnts:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw < 28 or bh < 14 or bw * bh < 420:
+            continue
+        row_support = np.count_nonzero(purple[y : y + bh, x : x + bw], axis=1)
+        supported_y = np.flatnonzero(row_support >= max(4.0, 0.08 * bw))
+        if len(supported_y) < 2:
+            continue
+        y += int(supported_y[0])
+        bh = int(supported_y[-1] - supported_y[0] + 1)
+        col_support = np.count_nonzero(purple[y : y + bh, x : x + bw], axis=0)
+        supported_x = np.flatnonzero(col_support >= max(3.0, 0.08 * bh))
+        if len(supported_x) < 2:
+            continue
+        x += int(supported_x[0])
+        bw = int(supported_x[-1] - supported_x[0] + 1)
+        if (bw * sx) / max(bh * sy, 1.0) < 1.55:
+            continue
+
+        area = float(bw * bh)
+        p_ratio = float(np.count_nonzero(purple[y : y + bh, x : x + bw])) / area
+        if p_ratio < 0.08:
+            continue
+        r_ratio = float(np.count_nonzero(red_m[y : y + bh, x : x + bw])) / area
+        b_ratio = float(np.count_nonzero(blue_m[y : y + bh, x : x + bw])) / area
+        cid = None
+        if r_ratio > 0.055 and r_ratio > b_ratio * 1.35:
+            cid = CID_RED_ZONE
+        elif b_ratio > 0.055 and b_ratio > r_ratio * 1.35:
+            cid = CID_BLUE_ZONE
+        if cid is None:
+            continue
+
+        zx1, zy1 = int(round(x * sx)), int(round(y * sy))
+        zx2, zy2 = int(round((x + bw) * sx)), int(round((y + bh) * sy))
+
+        cand = {
+            "cid": cid,
+            "x1": zx1,
+            "y1": zy1,
+            "x2": zx2,
+            "y2": zy2,
+            "score": 0.90,
+            "source": "geo",
+            "div_xy": None,
+        }
+        if not is_valid_safe_zone(frame, cand):
+            continue
+
+        # Estimate divider on full-res interior strictly within [0.35, 0.65] of width
+        ix1 = zx1 + int(math.floor((zx2 - zx1) * DIV_X_MIN_FRAC))
+        ix2 = zx1 + int(math.ceil((zx2 - zx1) * DIV_X_MAX_FRAC))
+        iy1 = zy1 + int((zy2 - zy1) * 0.25)
+        iy2 = zy1 + int((zy2 - zy1) * 0.78)
+        if ix2 > ix1 and iy2 > iy1:
+            sub_hsv = cv2.cvtColor(frame[iy1:iy2, ix1:ix2], cv2.COLOR_BGR2HSV)
+            cand["div_xy"] = estimate_zone_divider(sub_hsv, ix1, iy1, zx1, zx2, zy1, zy2)
+        out.append(cand)
+    return out
+
+
+def detect_pile_blobs_cv(
+    raw_frame: np.ndarray,
+    dets: list[dict],
+    *,
+    plow_closed: bool = False,
+) -> list[dict]:
+    """Pure OpenCV connected-region big-pile detector on 320x180 (NO YOLO box counting).
+
+    Decides whether a mass is a multi-block pile strictly from its visual footprint on the
+    white arena floor (green + orange + blue + dark core blocks), normalized by perspective
+    depth `y2`. Never lets YOLO box merging suppress a real 4~6 block pile, and never lets
+    2 isolated/loose blocks trigger a full-power ram.
+    """
+    if raw_frame is None or raw_frame.size == 0:
+        return []
+    fh, fw = raw_frame.shape[:2]
+    sw, sh = 320, 180
+    sx, sy = fw / float(sw), fh / float(sh)
+    small = cv2.resize(raw_frame, (sw, sh), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    roi = np.zeros((sh, sw), dtype=np.uint8)
+    y_horizon = max(0, min(sh, int(round(176.0 / sy))))
+    roi[y_horizon:, :] = 255
+
+    if plow_closed:
+        plow_pts = np.array(
+            [[int(sw * 0.22), sh], [int(sw * 0.50), int(sh * 0.72)], [int(sw * 0.78), sh]],
+            dtype=np.int32,
+        )
+    else:
+        plow_pts = np.rint(np.array(GRAY_HIGH_MASK, dtype=np.float64) / (sx, sy)).astype(np.int32)
+    cv2.fillConvexPoly(roi, plow_pts, 0)
+
+    purple_rim = ((H >= 118) & (H <= 155) & (S >= 45) & (V >= 35)).astype(np.uint8) * 255
+    purple_rim = cv2.dilate(purple_rim, np.ones((5, 7), dtype=np.uint8))
+    roi[purple_rim > 0] = 0
+
+    for d in dets:
+        if int(d["cid"]) in ZONE_CIDS:
+            zx1 = max(0, int(math.floor((float(d["x1"]) - 42.0) / sx)))
+            zy1 = max(0, int(math.floor((float(d["y1"]) - 28.0) / sy)))
+            zx2 = min(sw, int(math.ceil((float(d["x2"]) + 42.0) / sx)))
+            zy2 = min(sh, int(math.ceil((float(d["y2"]) + 28.0) / sy)))
+            if zx2 > zx1 and zy2 > zy1:
+                roi[zy1:zy2, zx1:zx2] = 0
+
+    green_m = (H >= 36) & (H <= 88) & (S >= 75) & (V >= 55)
+    orange_m = (H >= 4) & (H <= 22) & (S >= 105) & (V >= 75)
+    blue_m = (H >= 85) & (H <= 122) & (S >= 75) & (V >= 60)
+    dark_m = (S <= 110) & (V <= 55)
+
+    k_open = np.ones((3, 3), dtype=np.uint8)
+    green_clean = cv2.morphologyEx((green_m & (roi > 0)).astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+    orange_clean = cv2.morphologyEx((orange_m & (roi > 0)).astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+    supply_clean = cv2.bitwise_or(green_clean, orange_clean)
+    blue_clean = cv2.morphologyEx((blue_m & (roi > 0)).astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open)
+    # Include dark core blocks only when adjacent to colored blocks (avoids floor text/lines)
+    color_fg = cv2.bitwise_or(supply_clean, blue_clean)
+    color_halo = cv2.dilate(color_fg, np.ones((7, 7), dtype=np.uint8))
+    dark_clean = cv2.morphologyEx(
+        ((dark_m & (roi > 0) & (color_halo > 0))).astype(np.uint8) * 255, cv2.MORPH_OPEN, k_open
+    )
+
+    fg = cv2.bitwise_or(color_fg, dark_clean)
+    grouped = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 7)))
+    cnts, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    yolo_supplies = [
+        d
+        for d in dets
+        if int(d["cid"]) in (CID_ORDINARY, CID_CORE, CID_CASUALTY)
+        and int(d["y2"]) >= 200
+        and (d.get("score") is None or float(d["score"]) >= 0.28)
+    ]
+
+    blobs: list[dict] = []
+    for cnt in cnts:
+        x, y, bw_s, bh_s = cv2.boundingRect(cnt)
+        x1, y1 = int(round(x * sx)), int(round(y * sy))
+        x2, y2 = int(round((x + bw_s) * sx)), int(round((y + bh_s) * sy))
+        bw, bh = x2 - x1, y2 - y1
+        # Ignore tiny fragments, single close bumper blocks (y1 >= 520), and giant off-arena room floor blobs (bw >= 900)
+        if bw < 90 or bw >= 900 or bh < 35 or y2 < 245 or y1 >= 520:
+            continue
+        # Require at least 1 real YOLO supply/casualty box overlapping the blob (NOT counting boxes —
+        # purely guarantees we are looking at actual blocks rather than lab floor/furniture outside the mat!)
+        has_yolo_anchor = any(
+            int(d["x2"]) >= x1 - 24
+            and int(d["x1"]) <= x2 + 24
+            and int(d["y2"]) >= y1 - 24
+            and int(d["y1"]) <= y2 + 24
+            for d in yolo_supplies
+        )
+        if not has_yolo_anchor:
+            continue
+
+        c_mask = np.zeros((bh_s, bw_s), dtype=np.uint8)
+        cv2.drawContours(c_mask, [cnt - [x, y]], -1, 255, -1)
+        sub_sup = (supply_clean[y : y + bh_s, x : x + bw_s] > 0) & (c_mask > 0)
+        sub_grn = (green_clean[y : y + bh_s, x : x + bw_s] > 0) & (c_mask > 0)
+        sub_org = (orange_clean[y : y + bh_s, x : x + bw_s] > 0) & (c_mask > 0)
+        sub_blu = (blue_clean[y : y + bh_s, x : x + bw_s] > 0) & (c_mask > 0)
+        sub_drk = (dark_clean[y : y + bh_s, x : x + bw_s] > 0) & (c_mask > 0)
+
+        sup_px = int(np.count_nonzero(sub_sup))
+        drk_px = int(np.count_nonzero(sub_drk))
+        blu_px = int(np.count_nonzero(sub_blu))
+        tot_px = sup_px + drk_px + blu_px
+        if tot_px <= 0 or sup_px <= 0:
+            continue
+
+        sup_area = float(sup_px) * sx * sy
+        tot_area = float(tot_px) * sx * sy
+        if tot_area >= 180000.0:
+            continue
+        bbox_area = float(bw * bh)
+        grn_area = float(np.count_nonzero(sub_grn)) * sx * sy
+        org_area = float(np.count_nonzero(sub_org)) * sx * sy
+        mixed_colors = grn_area >= 1200.0 and org_area >= 1200.0
+        # Reject tiny fragments or pure-blue hazard clusters (never ram pure blue!)
+        if sup_area < 3600.0:
+            continue
+        sup_ratio = float(sup_px + drk_px) / float(tot_px)
+        blue_ratio = float(blu_px) / float(tot_px)
+        if sup_ratio < 0.50 or blue_ratio > 0.45:
+            continue
+        if (x1 <= 2 or x2 >= fw - 3) and bw < 160 and tot_area < 12000.0:
+            continue
+
+        # Perspective-normalized single-cube footprint at depth y2:
+        # Pure OpenCV region check — catches all 3+ block piles (including green+black+blue)
+        # while ignoring isolated single blocks and loose 2-block leftovers!
+        single_w = max(68.0, 0.27 * (float(y2) - 120.0))
+        single_area = single_w * single_w
+        wide_pile = bw >= max(185.0, 2.15 * single_w) and tot_area >= max(13000.0, 1.75 * single_area)
+        dense_pile = tot_area >= max(20000.0, 2.30 * single_area)
+        packed_mixed = mixed_colors and bw >= max(165.0, 1.95 * single_w) and tot_area >= max(12500.0, 1.65 * single_area)
+        if not (wide_pile or dense_pile or packed_mixed):
+            continue
+
+        fg_sub = sub_sup | sub_drk | sub_blu
+        fg_ys, fg_xs = np.nonzero(fg_sub)
+        cx = (float(x) + float(fg_xs.mean())) * sx
+        cy = (float(y) + float(fg_ys.mean())) * sy
+        blobs.append(
+            {
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "cx": round(cx, 1),
+                "cy": round(cy, 1),
+                "bw": bw,
+                "bh": bh,
+                "area": int(round(tot_area)),
+                "bbox_area": int(round(bbox_area)),
+                "supply_area": int(round(sup_area)),
+                "supply_ratio": round(sup_ratio, 3),
+                "mixed_colors": bool(mixed_colors),
+                "blue_ratio": round(blue_ratio, 3),
+                "pile_score": round(tot_area / max(1.0, single_area), 2),
+                "source": "cv_pile",
+            }
+        )
+    blobs.sort(key=lambda b: (b["pile_score"], b["area"]), reverse=True)
+    return blobs
+
+
+def compute_stage1_cluster(dets: list[dict]) -> dict | None:
+    """Compute Stage-1 approach target (w, y_bot, cx_err) from foreground center items."""
+    zones = [d for d in dets if int(d["cid"]) in ZONE_CIDS]
+    candidates: list[dict] = []
+    for d in dets:
+        if int(d["cid"]) not in (CID_ORDINARY, CID_CORE, CID_CASUALTY):
+            continue
+        cx, cy = bbox_center(d)
+        near_zone = any(
+            float(z["x1"]) - 60.0 <= cx <= float(z["x2"]) + 60.0
+            and float(z["y1"]) - 40.0 <= cy <= float(z["y2"]) + 40.0
+            for z in zones
+        )
+        if not near_zone:
+            candidates.append(d)
+    if not candidates:
+        return None
+    anchor = max(
+        candidates,
+        key=lambda d: (int(d["y2"]), -abs(bbox_center(d)[0] - 640.0)),
+    )
+    anchor_cx = bbox_center(anchor)[0]
+    anchor_y2 = int(anchor["y2"])
+    cluster = [
+        d
+        for d in candidates
+        if int(d["y2"]) >= anchor_y2 - 110 and abs(bbox_center(d)[0] - anchor_cx) <= 360.0
+    ] or [anchor]
+    x0 = min(int(d["x1"]) for d in cluster)
+    x1 = max(int(d["x2"]) for d in cluster)
+    y1 = max(int(d["y2"]) for d in cluster)
+    areas = [max(1, (int(d["x2"]) - int(d["x1"])) * (int(d["y2"]) - int(d["y1"]))) for d in cluster]
+    cx = sum(bbox_center(d)[0] * a for d, a in zip(cluster, areas)) / float(sum(areas))
+    return {"w": x1 - x0, "y_bot": y1, "cx_err": int(round(cx - 640.0))}
+
+
+def _filter_high_cam_dets(
+    raw_frame: np.ndarray, dets: list[dict], *, plow_closed: bool
+) -> list[dict]:
+    """Filter horizon background noise, gray-plow nose self-hits, and green-over-orange ghosts."""
+    greens = [
+        d
+        for d in dets
+        if int(d["cid"]) == CID_ORDINARY
+        and d.get("source") == "yolo"
+        and float(d.get("score") or 0.0) >= 0.70
+    ]
+    kept: list[dict] = []
+    for d in dets:
+        cid = int(d["cid"])
+        if cid in ITEM_CIDS:
+            y1, y2 = int(d["y1"]), int(d["y2"])
+            if y2 <= HIGH_CAM_HORIZON_Y2 or (y1 <= 10 and y2 <= 165):
+                continue
+            if not plow_closed and cid in (CID_ORDINARY, CID_CORE, CID_CASUALTY):
+                cx, cy = bbox_center(d)
+                if point_in_polygon(cx, cy, GRAY_HIGH_MASK):
+                    continue
+            if (
+                cid == CID_CASUALTY
+                and d.get("source") == "yolo"
+                and float(d.get("score") or 0.0) < 0.35
+                and any(bbox_iou(d, g) >= 0.90 for g in greens)
+            ):
+                continue
+        kept.append(d)
+    return kept
+
+
+class VisionPipeline:
+    """Stateless-per-frame fusion pipeline separating high-cam (105 deg) and low-cam (160 deg)."""
+
+    def __init__(self, *, geo_zone_fusion: bool = True) -> None:
+        self.geo_zone_fusion = bool(geo_zone_fusion)
+
+    def process(
+        self,
+        raw_frame: np.ndarray,
+        raw_dets: list[dict],
+        *,
+        frame_id: int,
+        frame_t: float,
+        low_cam: bool,
+        plow_closed: bool,
+        need_pile_blobs: bool = False,
+        mcu_zone: int = 1,
+        mcu_yaw_deg: float = 0.0,
+        mcu_state: str = "UNKNOWN",
+    ) -> VisionFrame:
+        if low_cam:
+            # Low-cam (160 deg): v3 YOLO primary ONLY, ZERO low_cv black/orange synthesis.
+            items_only = [dict(d) for d in raw_dets if int(d["cid"]) in ITEM_CIDS]
+            dets = dedup_same_class_items(items_only)
+            return VisionFrame(
+                frame_id=frame_id,
+                frame_t=frame_t,
+                low_cam=True,
+                dets=dets,
+                cv_blobs=[],
+                stage1_cluster=None,
+            )
+
+        expected_cid = expected_zone_cid_from_heading(mcu_zone, mcu_yaw_deg, mcu_state)
+        yolo_zones: list[dict] = []
+        dets: list[dict] = []
+        for raw_d in raw_dets:
+            d = dict(raw_d)
+            if int(d["cid"]) in ZONE_CIDS:
+                d = reclassify_zone_by_color(raw_frame, d, expected_cid=expected_cid)
+                if d is None:
+                    continue
+                yolo_zones.append(d)
+            dets.append(d)
+
+        if self.geo_zone_fusion:
+            for gz in detect_safe_zones_geo(raw_frame):
+                gz = reclassify_zone_by_color(raw_frame, gz, expected_cid=expected_cid)
+                if gz is None:
+                    continue
+                matched = None
+                for yz in yolo_zones:
+                    if int(yz["cid"]) == int(gz["cid"]) and bbox_iou(gz, yz) >= 0.25:
+                        matched = yz
+                        break
+                if matched is not None:
+                    if gz.get("div_xy") is not None:
+                        matched["div_xy"] = gz["div_xy"]
+                else:
+                    dets.append(gz)
+
+        dets = dedup_same_class_items(dedup_cross_class_zones(dets))
+        dets = _filter_high_cam_dets(raw_frame, dets, plow_closed=plow_closed)
+
+        cv_blobs = (
+            detect_pile_blobs_cv(raw_frame, dets, plow_closed=plow_closed)
+            if need_pile_blobs
+            else []
+        )
+        s1_cluster = compute_stage1_cluster(dets)
+        return VisionFrame(
+            frame_id=frame_id,
+            frame_t=frame_t,
+            low_cam=False,
+            dets=dets,
+            cv_blobs=cv_blobs,
+            stage1_cluster=s1_cluster,
+        )

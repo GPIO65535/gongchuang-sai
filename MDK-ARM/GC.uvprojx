@@ -638,6 +638,11 @@
               <FilePath>..\BSP\IMU.h</FilePath>
             </File>
             <File>
+              <FileName>ChassisTest.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BSP\ChassisTest.c</FilePath>
+            </File>
+            <File>
               <FileName>Motor.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\BSP\Motor.c</FilePath>
@@ -656,6 +661,46 @@
               <FileName>Servo.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\BSP\Servo.h</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Nav.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BSP\Stage1Nav.c</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Nav.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\BSP\Stage1Nav.h</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Motion.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BSP\Stage1Motion.c</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Motion.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\BSP\Stage1Motion.h</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Log.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BSP\Stage1Log.c</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Log.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\BSP\Stage1Log.h</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Vision.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BSP\Stage1Vision.c</FilePath>
+            </File>
+            <File>
+              <FileName>Stage1Vision.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\BSP\Stage1Vision.h</FilePath>
             </File>
           </Files>
         </Group>
