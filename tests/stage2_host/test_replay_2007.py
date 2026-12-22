@@ -195,7 +195,7 @@ def test_hazard_seen_on_the_way_forces_a_side_check_before_the_ramp():
 
 
 # ---------------------------------------------------------------- 其他失分点
-def test_wrong_item_ahead_is_bypassed_once():
+def test_wrong_item_ahead_is_never_carried_up_the_ramp():
     """24.3s：送绿块时框前还顶着一个橙块，会被推进物资舱。"""
     ctrl = Stage2Controller()
     _deliver(ctrl, "APPROACH_ZONE", 1.0, 7.0)
@@ -207,7 +207,7 @@ def test_wrong_item_ahead_is_bypassed_once():
     _deliver(ctrl, "APPROACH_ZONE", 2.0, 8.0)
     for i in range(3):
         _step(ctrl, 2.1 + 0.04 * i, [zone, orange])
-    assert ctrl.phase == "APPROACH_ZONE"
+    assert ctrl.reason == "wrong_item_ahead"      # 正式规则：首次多带一块本轮就结束，绕过一次也不能放行
 
 
 def test_higher_value_item_is_preferred_at_equal_distance():
@@ -239,7 +239,7 @@ def test_oblique_entry_steps_sideways_instead_of_repeating_the_same_angle():
     green = Block(CID_ORDINARY, 0.15, 0.55, held=True)
     sim = _sim([green], x=0.42, y=0.30, yaw=38.0)
     phases = [p for p, _ in _watch(sim, 14.0)]
-    assert "SIDE_DRIVE" in phases
+    assert {"SIDE_DRIVE", "DETOUR_SIDE"} & set(phases)
     assert sim._in_bay(green)
 
 

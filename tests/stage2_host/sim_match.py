@@ -21,6 +21,7 @@ GROUND_K = vision_pipeline.GROUND_K_M
 CUBE = 0.27 * GROUND_K / F_PX       # 与视觉代码“单块宽度 = 0.27 * (y2 - 120)”一致
 ZONE_HALF_W, ZONE_FRONT, ZONE_BACK, WALL = 0.33, 1.14, 1.50, 1.46   # 围栏外沿
 RIM, HALF_CUBE = 0.03, 0.5 * CUBE
+LOW_HALF_PX = {0: 200, 1: 100, 2: 270, 3: 200}    # 低头画面里各类物块的半宽（像素，实车日志）
 PUSHER, HELD, TIP = 0.20, 0.20 + HALF_CUBE, 0.42    # 车头推物面、框内物块、灰框前端离相机的距离
 CENTER = 0.13                                       # 转动中心在相机后方
 
@@ -41,7 +42,7 @@ class MatchSim:
         # split_zone：按 2026-12-22 实车日志的现象，首次卸货后安全区框时常被拆开或只剩一半
         self.split_zone, self.split_rng = split_zone, random.Random(seed + 1000)
         self.split_kind, self.split_until = "full", 0.0
-        self.wheel, self.wheel_t, self.drive_since = (0, 0), 0.0, None
+        self.wheel, self.wheel_t, self.drive_since, self.drive_pwm = (0, 0), 0.0, None, 0
         self.box_rng = random.Random(seed + 3000)
         self.lag_rng, self.start_lag = random.Random(seed + 2000), 0.12
         self.speed_per_pwm = full_speed_mps / 16800.0   # 真实车速未测，按假设值扫描
@@ -114,9 +115,11 @@ class MatchSim:
             fwd, lat = self._rel(b.x, b.y)
             size = 1.4 if b.cid == CID_CASUALTY else 1.0
             if low:
-                if 0.10 < fwd < 0.55:
-                    cy = 640 - 1500 * (fwd - 0.13)
-                    out.append(self._box(b.cid, 640 + 2400 * lat, 170 * size, cy - 80, cy + 80))
+                # 低头画面按实车日志标定：灰框内宽 140mm 约 750px，绿块宽约 400px，只看得到框和框边十来厘米
+                cx, cy = 640 + 5200 * lat, 640 - 4000 * (fwd - PUSHER - HALF_CUBE)
+                half = LOW_HALF_PX[b.cid]
+                if abs(cx - 640) < 640 + 0.6 * half and -0.6 * half < cy < 720 + 0.6 * half:
+                    out.append(self._box(b.cid, cx, 2 * half, cy - 0.75 * half, cy + 0.75 * half))
             elif fwd > 0.15 and not b.held:
                 w = F_PX * CUBE / fwd * size
                 near = fwd - HALF_CUBE
@@ -174,8 +177,9 @@ class MatchSim:
             driving = cmd.mode == CTRL_MODE_DRIVE_YAW and cmd.speed_pwm != 0
             if not driving:
                 self.drive_since = None
-            elif self.drive_since is None:
+            elif self.drive_since is None or (cmd.speed_pwm > 0) != (self.drive_pwm > 0):    # 换向时要重新起步
                 self.drive_since, self.start_lag = self.t, self.lag_rng.uniform(0.06, 0.15)
+            self.drive_pwm = cmd.speed_pwm
             # 车轮有输出后仍要约 0.5s 才到满速（由日志中安全区前沿的变化反推）
             age = self.t - self.drive_since - self.start_lag if driving else 0.0
             target_v = cmd.speed_pwm * self.speed_per_pwm * max(0.0, min(1.0, age / 0.50)) if driving else 0.0
@@ -277,3 +281,217 @@ class MatchSim:
             self._update_blocks(cmd.plow_deg)
             dets, frame_t = self.view(cmd.cam_deg == CAM_DOWN_DEG), self.t
 
+
+
+# 规则图中央物块堆：6 列 4 行，每格 40mm；橙块横占两格
+PILE_LAYOUT = (
+    (2, -2.0, 1.5), (1, -0.5, 1.5), (3, 0.5, 1.5), (2, 2.0, 1.5),
+    (3, -2.5, 0.5), (0, -1.5, 0.5), (0, -0.5, 0.5), (0, 0.5, 0.5), (0, 1.5, 0.5), (1, 2.5, 0.5),
+    (1, -2.5, -0.5), (0, -1.5, -0.5), (0, -0.5, -0.5), (0, 0.5, -0.5), (0, 1.5, -0.5), (3, 2.5, -0.5),
+    (2, -2.0, -1.5), (3, -0.5, -1.5), (1, 0.5, -1.5), (2, 2.0, -1.5),
+)
+RADIUS = {0: 0.024, 1: 0.019, 2: 0.033, 3: 0.024}
+FRAME = ((0.10, -0.07), (TIP - 0.09, -0.07), (TIP, 0.0), (TIP - 0.09, 0.07), (0.10, 0.07))
+BODY = ((-0.05, -0.12), (PUSHER, -0.12), (PUSHER, 0.12), (-0.05, 0.12))
+
+
+class PileSim(MatchSim):
+    """物块开局挤成一堆的整场仿真：物块之间、物块与车体按碰撞推挤，撞出去后靠摩擦停下。
+
+    只看“会不会一直空转、会不会违规”，散开的形状与实物有差别，得分不能当作实际得分。
+    """
+
+    def __init__(self, seed: int, alliance: str, *, full_speed_mps: float = 1.6, split_zone: bool = False,
+                 jam_prob: float = 0.0, corner: int | None = None) -> None:
+        super().__init__(seed, alliance, full_speed_mps=full_speed_mps, split_zone=split_zone)
+        self.blocks = [Block(c, 0.041 * x, 0.041 * y) for c, x, y in PILE_LAYOUT]
+        self.speed = {id(b): (0.0, 0.0) for b in self.blocks}
+        k = self.rng.randrange(4) if corner is None else corner
+        sx, sy = (1 if k & 1 else -1), (1 if k & 2 else -1)
+        d = self.rng.uniform(0.50, 0.70)           # Stage-1 结束时已停在堆前
+        self.x, self.y = sx * d, sy * d
+        self.yaw = wrap_yaw_deg(math.degrees(math.atan2(self.x, -self.y)) + self.rng.uniform(-8.0, 8.0))
+        self.jam_rng, self.jam_prob = random.Random(seed + 4000), jam_prob
+        self.jammed: Block | None = None
+        self.jam_exit = 0.0
+        self.jam_s = 0.0
+        self.jam_count = 0
+        self.spin_s = 0.0                           # 搜索时转向的累计时间
+        self.first_green_t: float | None = None
+        self.violations: list[tuple[float, str]] = []
+        self.entered: dict[int, tuple[float, int]] = {}
+        self.opponent_hits = 0
+        self._in_opponent = False
+
+    # ---- 视觉 ----
+    def view(self, low: bool) -> list[dict]:
+        out = super().view(low)
+        if low:
+            return out
+        items = sorted((d for d in out if d["cid"] < 4), key=lambda d: -d["y2"])
+        shown: list[dict] = []
+        for d in items:                             # 后排被前排挡住大半时，检测不到
+            fwd = GROUND_K / max(1.0, d["y2"] - 120)
+            cover = sum(
+                max(0, min(d["x2"], n["x2"]) - max(d["x1"], n["x1"])) for n in shown
+                if 0.02 < fwd - GROUND_K / max(1.0, n["y2"] - 120) < 0.10 + 0.10 * fwd
+            )
+            if cover < 0.7 * (d["x2"] - d["x1"]):
+                shown.append(d)
+        return [d for d in out if d["cid"] >= 4] + shown
+
+    def blobs(self, dets: list[dict]) -> list[dict]:
+        """模拟 OpenCV 大堆检测的门槛：连成一片、够宽够大、蓝块不能太多。"""
+        left, out = [d for d in dets if d["cid"] < 4], []
+        while left:
+            group = [left.pop()]
+            for d in group:
+                near = [o for o in left if o["x1"] - 36 < d["x2"] and d["x1"] - 36 < o["x2"]
+                        and o["y1"] - 28 < d["y2"] and d["y1"] - 28 < o["y2"]]
+                left = [o for o in left if all(o is not n for n in near)]
+                group.extend(near)
+            x1, x2 = min(d["x1"] for d in group), max(d["x2"] for d in group)
+            y1, y2 = min(d["y1"] for d in group), max(d["y2"] for d in group)
+            area = {c: sum(0.75 * (d["x2"] - d["x1"]) * (d["y2"] - d["y1"]) for d in group if d["cid"] == c) for c in range(4)}
+            total, single = sum(area.values()), max(68.0, 0.27 * (y2 - 120)) ** 2
+            if (x2 - x1 < 90 or y2 < 245 or total < 9000 or total < 2.3 * single
+                    or area[3] > 0.45 * total or total / single < 2.7):
+                continue
+            out.append(dict(x1=x1, y1=y1, x2=x2, y2=y2, cx=0.5 * (x1 + x2), cy=0.5 * (y1 + y2), bw=x2 - x1,
+                            area=int(total), pile_score=total / single))
+        return out
+
+    # ---- 物理 ----
+    @staticmethod
+    def _push_out(poly, f: float, r: float, rad: float) -> tuple[float, float] | None:
+        """圆与凸多边形重叠时，返回把圆推出去的最小位移。"""
+        best = None
+        for (f0, r0), (f1, r1) in zip(poly, poly[1:] + poly[:1]):
+            ef, er = f1 - f0, r1 - r0
+            n = math.hypot(ef, er)
+            nf, nr = er / n, -ef / n
+            gap = (f - f0) * nf + (r - r0) * nr - rad
+            if gap >= 0.0:
+                return None
+            if best is None or gap > best[0]:
+                best = (gap, nf, nr)
+        return -best[0] * best[1], -best[0] * best[2]
+
+    def _move(self, cmd, dt: float) -> None:
+        if self.jammed is None:
+            before = (self.yaw, self.x, self.y)
+            super()._move(cmd, dt)
+            self._maybe_jam(before)
+            return
+        # 车底卡住：转不动、走不快；往前开时三棱锥才会从车尾滚出去
+        x, y, yaw = self.x, self.y, self.yaw
+        super()._move(cmd, dt)
+        self.x, self.y = x + 0.1 * (self.x - x), y + 0.1 * (self.y - y)
+        self.yaw = wrap_yaw_deg(yaw + 0.01 * wrap_yaw_deg(self.yaw - yaw))
+        self.jam_s += dt
+        self.jam_exit += dt if cmd.mode == CTRL_MODE_DRIVE_YAW and cmd.speed_pwm > 0 else 0.0
+        if self.jam_exit > 0.25 or self.jam_s > 25.0:
+            a = math.radians(self.yaw)
+            self.jammed.x, self.jammed.y = self.x + math.sin(a) * 0.12, self.y - math.cos(a) * 0.12
+            self.blocks.append(self.jammed)
+            self.jammed = None
+
+    def _maybe_jam(self, before) -> None:
+        if self.jam_prob <= 0.0 or (abs(self.yaw - before[0]) < 0.3 and self.vel > -0.05):
+            return
+        for b in self.blocks:
+            f, r = self._rel(b.x, b.y)
+            if b.cid == 1 and not b.held and -0.09 < f < 0.12 and abs(r) < 0.15 and self.jam_rng.random() < self.jam_prob:
+                self.blocks.remove(b)
+                self.jammed, self.jam_exit = b, 0.0
+                self.jam_count += 1
+                return
+
+    def _update_blocks(self, plow: int) -> None:
+        dt = 0.033
+        a = math.radians(self.yaw)
+        world = lambda f, r: (self.x - math.sin(a) * f + math.cos(a) * r, self.y + math.cos(a) * f + math.sin(a) * r)
+        down = plow >= 80
+        if plow <= 63 or (plow < 80 and self.vel < -0.02):
+            for b in self.blocks:
+                if b.held:
+                    b.held = False
+                    self.delivered.append((b.cid, self._in_bay(b)))
+        closing = down and not self.gate_closed
+        self.gate_closed = down and (self.gate_closed or closing)
+        start = {id(b): (b.x, b.y) for b in self.blocks}
+        for b in self.blocks:
+            f, r = self._rel(b.x, b.y)
+            if closing and not b.held and PUSHER - 0.02 <= f <= TIP - 0.05 and abs(r) <= 0.07:
+                b.held = True
+            if b.held:
+                b.x, b.y = world(max(PUSHER + RADIUS[b.cid], min(TIP - 0.06, f)), max(-0.045, min(0.045, r)))
+            else:
+                vx, vy = self.speed.get(id(b), (0.0, 0.0))
+                b.x, b.y = b.x + vx * dt, b.y + vy * dt
+        shapes = [BODY, FRAME] if down else [BODY]
+        for _ in range(8):
+            for b in self.blocks:
+                if b.held:
+                    continue
+                for poly in shapes:
+                    f, r = self._rel(b.x, b.y)
+                    push = self._push_out(poly, f, r, RADIUS[b.cid])
+                    if push is not None:
+                        b.x, b.y = world(f + push[0], r + push[1])
+            for i, p in enumerate(self.blocks):
+                for q in self.blocks[i + 1:]:
+                    dx, dy, need = q.x - p.x, q.y - p.y, RADIUS[p.cid] + RADIUS[q.cid] - 0.008
+                    gap = math.hypot(dx, dy)
+                    if gap >= need or gap < 1e-6 or (p.held and q.held):
+                        continue
+                    wp = 0.0 if p.held else 1.0 if q.held else 0.5
+                    ux, uy, over = dx / gap, dy / gap, need - gap
+                    p.x, p.y = p.x - ux * over * wp, p.y - uy * over * wp
+                    q.x, q.y = q.x + ux * over * (1.0 - wp), q.y + uy * over * (1.0 - wp)
+        for b in self.blocks:
+            b.x, b.y = max(-WALL, min(WALL, b.x)), max(-WALL, min(WALL, b.y))
+            vx, vy = (b.x - start[id(b)][0]) / dt, (b.y - start[id(b)][1]) / dt
+            v = math.hypot(vx, vy)
+            keep = 0.0 if b.held or v < 0.05 else max(0.0, min(v, 1.6) - 3.0 * dt) / v    # 摩擦减速约 3 m/s²
+            self.speed[id(b)] = (vx * keep, vy * keep)
+        self._check_rules()
+
+    def _check_rules(self) -> None:
+        if any(b.cid == 3 and self.on_or_in_zone(b) for b in self.blocks):
+            self.hazard_in_zone_t = self.hazard_in_zone_t or self.t
+        a = math.radians(self.yaw)
+        reach = PUSHER + 0.02
+        x, y = self.x - math.sin(a) * reach, self.y + math.cos(a) * reach
+        inside = abs(x) < ZONE_HALF_W and -y * self.sign > ZONE_FRONT
+        self.opponent_hits += inside and not self._in_opponent
+        self._in_opponent = inside
+        # 3 秒内先后碰到己方区的算同一趟：首趟只许 1 个绿块，伤员必须单独运
+        mine = [b for b in self.blocks if b.y * self.sign > 0 and self.on_or_in_zone(b)]
+        for b in mine:
+            if id(b) in self.entered:
+                continue
+            self.entered[id(b)] = (self.t, b.cid)
+            trip = [c for t, c in self.entered.values() if self.t - t < 3.0]
+            if len(trip) > 3 or (len(trip) > 1 and 2 in trip):
+                self.violations.append((self.t, "casualty_mixed" if 2 in trip else "over_three"))
+            elif self.first_green_t is None and (len(trip) > 1 or b.cid != 0):
+                self.violations.append((self.t, "first_trip"))
+        if self.first_green_t is None and any(b.cid == 0 and self._in_bay(b) and not b.held for b in mine):
+            self.first_green_t = self.t
+
+    def run(self, seconds: float = 180.0, dt: float = 0.033) -> None:
+        dets, blobs, frame_t = [], [], 0.0
+        while self.t < seconds and self.hazard_in_zone_t is None:
+            self.t += dt
+            cmd = self.ctrl.step(
+                self.t, dets, mcu_yaw_deg=self.yaw, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance=self.alliance,
+                frame_t=frame_t, wheel_pwm=self.wheel, wheel_t=self.wheel_t, cv_blobs=blobs,
+            )
+            self.states.add(self.ctrl.state)
+            self.spin_s += dt if self.ctrl.state == "SCAN" and cmd.mode == CTRL_MODE_TURN_YAW else 0.0
+            self._move(cmd, dt)
+            self._update_blocks(cmd.plow_deg)
+            low = cmd.cam_deg == CAM_DOWN_DEG
+            dets, frame_t = self.view(low), self.t
+            blobs = [] if low or not self.ctrl.needs_pile_blobs else self.blobs(dets)

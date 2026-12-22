@@ -417,7 +417,7 @@ def test_green_behind_orange_is_deprioritized_and_repeated_mix_changes_angle():
 
     ctrl = Stage2Controller()
     now = 1.0
-    for expected in ("", "MOVE_TURN"):
+    for expected in ("LOOK", "MOVE_TURN"):    # 第一次先停下看清，第二次直接换位置
         _step(ctrl, now)
         ctrl._start_recover("illegal_load")
         ctrl.phase, ctrl.heading, ctrl.deadline = "TURN", 0.0, now + 1.0

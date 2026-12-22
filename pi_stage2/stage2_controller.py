@@ -55,6 +55,7 @@ from .vision_pipeline import (
     compute_safe_zone_aim_x,
     ground_point,
     half_zone_sides,
+    in_closed_box,
     in_gray_pocket,
     item_in_target_bay,
     obstacle_intersects_corridor,
@@ -73,14 +74,45 @@ PLOW_CLOSE_DEG = 92
 PLOW_PROP_DEG = 108           # Brief downward press against floor to lift chassis when stuck
 
 # --- Field-tuned motion & vision parameters ---
-RAM_MAX = 20                  # Count ONLY completed push-through rams (keep breaking big piles!)
+RAM_MAX = 40                  # 整场撞堆上限，只计真正撞到的
 PILE_AREA_PX = 9000           # OpenCV pile region floor (block count is judged in vision_pipeline)
 RAM_PWM = 13200               # Controlled opening center-pile break
-RAM_CHARGE_S = 0.72           # Opening push-through time
 MID_RAM_PWM = 11500           # Controlled mid-game scatter (breaks clumps without launching blocks)
-MID_RAM_CHARGE_S = 0.48
-SOFT_RAM_PWM = 10800
-SOFT_RAM_S = 0.38             # Short gentle ram when home zone is far in background
+SOFT_RAM_PWM = 10800          # 朝安全区方向或余量不多时用较低速度，物块滑得近
+# 撞堆按距离停：框尖越过物块堆前沿 *_M 就停，并保证离安全区还有余量（2026-12-22 21:00 录像：
+# 原来只要物块堆在己方区方向且远于约 0.5m 就一律不撞，车只能原地转圈）
+RAM_TIP_M = 0.36              # 相机到框尖的水平距离（CAD 推算 0.32，画面反推 0.42，取中间值）
+RAM_DEEP_M = 0.60             # 开局大堆：从堆中间穿过去
+RAM_MID_M = 0.40
+RAM_SPLIT_M = 0.25            # 两三块挤在一起：框尖插进去即可
+RAM_MIN_M = 0.12              # 余量不够插进这么深就不撞
+RAM_ROOM_M = 0.50             # 停下时堆前物块离安全区前沿至少留这么远（被顶着走和滑行的距离）
+RAM_ROOM_BLUE_M = 0.60        # 堆里有蓝块时留得更多：蓝块进任一安全区本轮直接结束，堵在舱门口也送不进货
+RAM_STOP_M = 0.76             # 冲撞途中相机离任一安全区前沿不得小于此值
+RAM_BACK_M = 0.32             # 撞完只退这么远，仍能看清物块；退太远会丢掉目标
+RAM_BACK_MAX_S = 0.80
+RAM_SPOT_M = 0.35             # 同一处在 RAM_SPOT_S 内撞过 RAM_SPOT_MAX 次仍没散开，就先去别处
+RAM_SPOT_S = 25.0
+RAM_SPOT_MAX = 3
+PATH_BLOCKED_S = 6.0
+DIG_AFTER_LOOKS = 2
+SHAKE_DEG = 28.0              # 撞进大堆后左右摆动的角度，把两侧物块拨开（参考视频的做法）
+SHAKE_S = 0.60
+ZONE_GAP_M = 2.28             # 规则图：两个安全区前沿之间的距离
+RIM_MIN_SPAN_M = 0.30
+RIM_JUMP_M = 0.12
+ZONE_SEEN_S = 45.0            # 靠里程推算安全区距离的有效时间和里程，走得越远余量留得越多
+ZONE_SEEN_M = 6.0
+ZONE_DRIFT = 0.12
+TOUCH_M = 0.11                # 框宽 140mm：两块中心近于此值会被同时框住，必须先撞开
+TOUCH_BLUE_M = 0.16           # 蓝块离得稍远也不能一起框
+TANGLE_S = 15.0               # 刚在这里框到过蓝块或混装，下次先撞散再抓
+REAR_M = 0.20                 # 相机到车尾的距离（CAD）
+REAR_CLEAR_M = 0.35           # 倒车时车尾离任一安全区前沿至少留这么远（车尾也会顶着物块滑进去）
+SIDE_BLIND_M = 0.34           # 相机看不到比这更近的地面，贴在车旁的物块只能靠记忆
+SIDE_HALF_M = 0.19            # 记忆里的物块离车中线近于此值，就会被车头两角顶着走
+TARGET_MATCH_PX = 160.0
+GRAB_ROOM_M = 0.14            # 正对安全区抓取时，物块离前沿至少这么远，否则会把旁边的物块顶上围栏
 HOME_YAW_CLAMP_DEG = 28.0     # Reject corner departure zones (+-38..50 deg off nominal axis)
 
 BLUE_SAFE_PX = 85             # Extra-wide high-cam lateral buffer around blue hazards
@@ -148,12 +180,25 @@ VERIFY_NEAR_M = 0.50          # 退到前沿离相机这么远就停车确认：
 REVISIT_STOP_M = 0.62         # 首绿没看清时回到安全区前复查，停在这么远处
 REVISIT_HOLD_S = 0.80
 REVISIT_WAIT_S = 20.0         # 首绿未确认后这么久仍没送成新的，就回去复查
+LEFT_NEAR_M, LEFT_IN_M = -0.30, 0.02    # 近侧底边越过前沿的深度在这个范围内，才算“没进去”
+DRAG_LIMIT = 2                # 停在错误一侧的物块最多拖出来重送几次
+DRAG_REACH_M = 0.75
+DRAG_MAX_ANGLE_DEG = 30.0
+CORNER_S, CORNER_M = 15.0, 3.5    # 靠里程记住的安全区边角，在这段时间和里程内可用于瞄准
+BAY_AIM_DEPTH_M = 0.12
 REPUSH_LIMIT = 2              # 物块停在坡前或围栏上时，最多就地补推几次
 REPUSH_MAX_ANGLE_DEG = 14.0
 REPUSH_HAZARD_M = 0.20        # 补推路线旁边这么近有蓝块就放弃
 RECOVER_BACK_S = 0.70
+RECOVER_BACK_M = 0.38
 PROP_PUSH_S = 0.26            # Brief plow-down prop to lift genuinely wedged chassis
 PROP_BACK_S = 0.24            # Reverse kick while propped before snapping plow back to 63 deg
+ROCK_STALL_S = 1.60           # 转不动时先往前冲再退：三棱锥从车尾或两侧轮间钻进车底，车头封着，只能从车尾出来
+ROCK_PWM = 12000
+ROCK_FWD_S = 0.45
+ROCK_BACK_S = 0.30
+ROCK_COOLDOWN_S = 5.0
+ROCK_ZONE_M = 0.60            # 离任一安全区近于此值就不前冲，改用下压撑地再倒车
 STUCK_TURN_STALL_S = 2.20     # 累计下发转向 >=2.2s 而航向变化 <3 度，才算真正卡死
 STUCK_TURN_MIN_ERR_DEG = 20.0
 TURN_REARM_S = 1.0            # MCU 转向失败后会锁存；航向停滞这么久就微调目标角，让它重新发力
@@ -173,6 +218,11 @@ YAW_JUMP_DEG = 4.0            # 相邻两次航向差超过此值说明正在快
 CLOSE_ZONE_Y2 = 690           # 安全区下沿到这里，说明车已贴着紫边
 CLOSE_ZONE_MEMORY_S = 4.0
 RELOCATE_S = 0.70
+LOOK_S = 0.20                 # 每次重新搜索先停稳看几帧，避免一帧漏检就转走
+ITEM_MEMORY_S = 25.0          # 记住看到过的物块，搜索时直接转过去，不盲目转圈
+ITEM_SKIP_S = 10.0            # 看着却动不了手的物块（例如贴着安全区），这段时间内不再回头看
+ITEM_MATCH_M = 0.14
+RELOCATE_LOOK_M = 0.80
 ILLEGAL_BEFORE_MOVE = 2       # 连续这么多次因混装退出，就换个位置和角度再抓
 LOSS_WINDOW_S = 6.0           # 同一方位在此时间内两次锁定后又丢失，就暂时跳过
 LOSS_AVOID_S = 8.0
@@ -188,9 +238,29 @@ HAZARD_NEAR_M = 0.60          # 运送途中蓝块离得这么近，上坡前必
 HAZARD_SIDE_M = 0.20          # 蓝块横向离车中线小于此值会被车身或车轮带着走
 HAZARD_MEMORY_S = 4.0
 TURN_CENTER_M = 0.13          # 转动中心在相机后方
+# 舱门前只有零星物块挡路时，把灰框侧边贴到它旁边再转向，横着拨到场地外侧
+BRUSH_MAX = 2                 # 每趟最多拨两次
+BRUSH_SIDE_M = 0.15           # 贴过去时灰框中线与物块的横向距离
+BRUSH_REACH_M = 0.46          # 拨动时物块离转动中心的距离，落在灰框侧边中段
+BRUSH_OUT_DEG = 40.0
+BRUSH_TIP_M = 0.72            # 拨动时转动中心离前沿至少这么远，灰框前端碰不到围栏
+BRUSH_ROOM_M = 0.18           # 被拨的物块离前沿至少这么远
+BRUSH_PILE = 4                # 要拨的物块达到这个数就是一堆，会互相顶着滑进去，不拨
+BRUSH_ROOM_BLUE_M = 0.32      # 蓝块进安全区本轮直接结束，离得近就不碰，改走绕行
 SWEEP_RADIUS_M = 0.62         # 原地转向时灰框扫过的半径
 SWEEP_PAD_DEG = 18.0
 CLEAR_S = 0.55                # 转向会扫到蓝块时，先前进或后退这么久让开
+ROUTE_HALF_M = 0.20           # 绕行路线两侧要空出的半宽：车身半宽加一个物块
+ROUTE_TURN_M = 0.78           # 离己方区近于此值就不横着原地转：框尖扫过的半径 0.55m，会把旁边的物块扫进去
+ROUTE_BACK_MAX_S = 0.90
+ROUTE_STAND_M = 0.90          # 绕行终点：相机停在舱位正前方这么远处，转正后框尖离前沿仍有约 0.3m
+ROUTE_LEGS = (0.35, 0.60, 0.90)
+ROUTE_BLUE_COST = 20.0        # 路线上有蓝块基本不可取；其他物块会被框尖拨开，只算多走半米
+ROUTE_ITEM_COST = 0.5
+DELIVER_MAX_S = 15.0          # 一趟送这么久还没到，就地放下重来，避免带着货来回兜圈
+SIDE_CHECK_MOVE_M = 0.12      # 低头检查过车旁后，至少再走这么远才值得再查
+ROUTE_GAIN_M = 0.40           # 绕行要明显划算才绕
+DETOUR_LIMIT = 5
 BAY_BLOCK_S = 40.0            # 舱门口被蓝块堵住后，这段时间内先送另一个舱的物块
 PROP_COOLDOWN_S = 8.0         # Long cooldown so plow prop NEVER fires repeatedly
 
@@ -356,13 +426,51 @@ def choose_target(
     return max(candidates, key=_rank, default=None)
 
 
+def _ground(d: dict) -> tuple[float, float]:
+    return ground_point(_cx(d), float(d["y2"]))
+
+
+def _gap(a: dict, b: dict) -> float:
+    """两个物块接地点之间的地面距离（米）；像素距离会随远近变化，不能直接比较。"""
+    (af, al), (bf, bl) = _ground(a), _ground(b)
+    return math.hypot(af - bf, al - bl)
+
+
+def needs_split(target: dict, dets: list[dict], need_first_green: bool) -> bool:
+    """目标旁边挤着不能一起运的物块：框下去必然混装，得先用框尖撞开。"""
+    near = [
+        int(o["cid"]) for o in dets
+        if o is not target and int(o["cid"]) in ITEM_CIDS
+        and _gap(target, o) <= (TOUCH_BLUE_M if int(o["cid"]) == CID_HAZARD else TOUCH_M)
+    ]
+    return bool(near) and legal_load([int(target["cid"]), *near], need_first_green) is None
+
+
+def item_clusters(dets: list[dict]) -> list[list[dict]]:
+    """把安全区外挤在一起的物块（含蓝块）分组；大堆检测只认大片连通色块，两三块挤在一起要靠这里。"""
+    left = [d for d in dets if int(d["cid"]) in ITEM_CIDS and not _in_any_zone(d, dets)]
+    groups = []
+    while left:
+        group = [left.pop()]
+        for d in group:
+            near = [
+                o for o in left
+                if _gap(d, o) <= (TOUCH_BLUE_M if CID_HAZARD in (int(d["cid"]), int(o["cid"])) else TOUCH_M)
+            ]
+            left = [o for o in left if all(o is not n for n in near)]
+            group.extend(near)
+        groups.append(group)
+    return groups
+
+
 def legal_load(cids: list[int], need_first_green: bool, *, max_items: int = 2) -> int | None:
     """Evaluate competition cargo legality for items inside the gray plow pocket.
 
     Prefers clean single-block transport (max_items=2 only as a safe cap if two same-bay
     supplies tumble in together; never allows 3-block jams, hazards, or mixed orange).
+    首趟只能有 1 个绿块：《评分与规则》2.3(10) 规定多于 1 个时本轮直接结束。
     """
-    if not (1 <= len(cids) <= max_items):
+    if not (1 <= len(cids) <= (1 if need_first_green else max_items)):
         return None
     cid_set = set(int(c) for c in cids)
     allowed = {CID_ORDINARY} if need_first_green else {CID_ORDINARY, CID_CORE, CID_CASUALTY}
@@ -430,8 +538,29 @@ class Stage2Controller:
 
         # Sub-phase internal state
         self.soft_ram = False
-        self.ram_through_t: float | None = None
-        self.last_pile: tuple[float, int] = (640.0, 360)
+        self.ram_kind = "deep"                 # deep 开局大堆 / mid 中途大堆 / split 两三块挤在一起
+        self.ram_bearing = 0.0                 # 正在撞的物块堆方位；转向时靠它在画面里对上同一堆
+        self.path_blocked_t = -1e9             # 回舱路被堵：这个时刻之前优先撞散挡路的物块
+        self.ram_plate = False                 # 这一撞改用抬框后的推板
+        self.ram_from = 0.0                    # 开始对准时的方位
+        self.ram_depth_m = 0.0
+        self.ram_left_m = 0.0                  # 离停止点还要走多远
+        self.ram_hit = False                   # 框尖已碰到物块堆
+        self.ram_back_m = 0.0
+        self.ram_odo = 0.0
+        self.ram_spots: list[tuple[float, float, float]] = []        # 撞过的位置（x, y, 时间）
+        self.shake_goals: list[float] = []
+        self.tangled: list[tuple[float, float, float]] = []          # 框到过蓝块或混装的位置（x, y, 时间）
+        self.home_rim: tuple[float, float, float] | None = None      # 己方区前沿沿场地轴线的位置（位置, 时间, 里程）
+        self.rim_jumps = 0
+        self.home_left: tuple[float, float, float] | None = None     # 己方区左外角的横向位置，只用于规划绕行
+        self.item_mem: list[dict[str, float]] = []                   # 看到过的物块（含蓝块）
+        self.route_m = 0.0
+        self.route_cost = 0.0
+        self.brush_count = 0
+        self.brush_end = 0.0
+        self.route_legs = 0
+        self.route_from_m = 0.0
         self.turn_goal: float | None = None
         self.turn_side = False
 
@@ -460,6 +589,8 @@ class Stage2Controller:
         self.rim_left_m = 0.0                  # 推坡时相机到紫边前沿的剩余距离
         self.repushing = False
         self.repush_count = 0
+        self.drag_count = 0
+        self.credited = False                  # 本趟是否已记过入舱成绩
         self.green_unverified = False          # 送过绿块但没能确认，值得回去再看一眼
         self.green_unverified_t = 0.0
         self.revisiting = False
@@ -469,6 +600,7 @@ class Stage2Controller:
         # 里程估算（起点任意，只用于几秒内的相对位置）
         self.odo_x = self.odo_y = self.odo_path = self.v_est = 0.0
         self.odo_signed = 0.0
+        self._odo_yaw: float | None = None
         self.speed_scale = 1.0
         self._cal_ref: tuple[float, float, float] | None = None      # （前沿距离, 有向里程, 航向）
         self.side_step_m = 0.0
@@ -479,10 +611,14 @@ class Stage2Controller:
         self.hazard_mem: list[tuple[float, float, float]] = []       # （x, y, 时间）
         self.hazard_close_t = -1e9
         self.load_checked_t = -1e9
+        self.load_checked_m = -1e9
+        self.load_reclosed = False             # 途中抬过框又落下，可能把旁边的物块一起扣进来，要低头复查
+        self.carry_t = 0.0                     # 本趟货物框住的时间
         self.load_empty_hits = 0
         self.clear_moves = 0
         self.clear_pwm = 0
         self.back_from_t = 0.0
+        self.back_from_m = 0.0
         self.detour_sign = 1.0     # 绕行方向：蓝块在右就往左绕
         self._rim_t = -1e9
         self.bay_blocked: dict[bool, float] = {}                     # {是否伤员舱: 截止时间}
@@ -511,9 +647,10 @@ class Stage2Controller:
         self._retreat_extended = False
         self._retreat_view_t: float | None = None
         self._last_prop_t = -1e9
+        self._last_rock_t = -1e9
         self.prop_count = 0
-        self.is_mid_ram = False
-        self.ram_block: tuple[float, float] | None = None  # （截止时间, 方位角）
+        self.rock_count = 0
+        self.ram_block: list[tuple[float, float]] = []     # 被安全区保护拦下的（截止时间, 方位角）
         self.wheel_pwm: tuple[int, int] | None = None
         self.wheel_t: float | None = None
 
@@ -591,14 +728,22 @@ class Stage2Controller:
 
     def _default_plow_deg(self) -> int:
         if self.state == "RAM":
-            return PLOW_OPEN_DEG if self.phase == "BACK" else PLOW_CLOSE_DEG
+            return PLOW_OPEN_DEG if self.phase == "BACK" or self.ram_plate else PLOW_CLOSE_DEG
+        if self.state == "RECOVER" and self.phase in ("ROCK_FWD", "ROCK_BACK") and self.carrying_cid is not None:
+            return PLOW_CLOSE_DEG    # 框里有货就别松开
         if self.state in ("SCAN", "APPROACH"):
+            if self.phase in ("TURN", "MOVE_TURN"):
+                gap = self._home_gap_m()    # 在安全区边上转头看时先抬框，免得把物块扫进去
+                if gap is not None and not ROUTE_TURN_M < gap < ZONE_GAP_M - ROUTE_TURN_M:
+                    return PLOW_OPEN_DEG
             return PLOW_CRUISE_DEG
         if self.state == "GRAB":
             return PLOW_CLOSE_DEG if self.phase == "CHECK" else PLOW_OPEN_DEG
         if self.state == "DELIVER":
-            if self.phase in ("UNLOAD", "RETREAT", "VERIFY", "UTURN"):
+            if self.phase in ("UNLOAD", "RETREAT", "VERIFY", "UTURN", "DRAG_AIM", "DRAG_IN"):
                 return PLOW_OPEN_DEG
+            if self.phase in ("DRAG_HOOK", "DRAG_BACK"):
+                return PLOW_CRUISE_DEG    # 框底高过 20mm 紫边又低于物块顶面，能勾着物块退出来
             if self.phase == "RAMP_PUSH" and self.repushing:
                 return PLOW_OPEN_DEG
             # 框已伸到紫边上方时倒车要保持预抬，避免勾住紫边；离得远则落框，把物块一起带走
@@ -723,7 +868,9 @@ class Stage2Controller:
             self.dets, self.cv_blobs, self.opponent_ahead = [], [], False
         if not self.is_low_cam:
             self._track_home_zone()
+            self._track_home_rim()
             self._track_hazards()
+            self._track_items()
 
         gap = 0.0 if prev_t is None else self.now - prev_t
         if self.hold_reason is not None or gap > INTERRUPT_GAP_S:
@@ -734,6 +881,8 @@ class Stage2Controller:
             if stuck_reason == "stuck_turn_backoff":
                 self._reset_turn_stall()
                 cmd = self._start_recover(stuck_reason, turn_away=True)
+            elif stuck_reason == "stuck_turn_rock":
+                cmd = self._start_rock()
             elif stuck_reason is not None:
                 cmd = self._start_prop_unstuck(stuck_reason)
             else:
@@ -746,7 +895,7 @@ class Stage2Controller:
                     "RECOVER": self._step_recover,
                 }[self.state]
                 cmd = handler()
-        cmd = self._rearm_turn(cmd)
+        cmd = self._limit_near_zone(self._rearm_turn(cmd))
         if cmd.cam_deg != self.last_cmd.cam_deg:
             self._cam_ready_t = self.now + CAM_SETTLE_S
         self.last_cmd = cmd
@@ -824,6 +973,8 @@ class Stage2Controller:
             self._stall_s += min(max(0.0, dt), 0.25)
         if (self.now - self._last_prop_t) < PROP_COOLDOWN_S:
             return "stuck_turn_backoff" if self._stall_s >= STUCK_BACKOFF_S else None
+        if self._stall_s >= ROCK_STALL_S and self.now - self._last_rock_t >= ROCK_COOLDOWN_S and self._rock_clear():
+            return "stuck_turn_rock"
         return "stuck_turn_stall" if self._stall_s >= STUCK_TURN_STALL_S else None
 
     def _rearm_turn(self, cmd: ControlCommand) -> ControlCommand:
@@ -878,6 +1029,12 @@ class Stage2Controller:
         self.odo_y += math.cos(a) * step
         self.odo_path += abs(step)
         self.odo_signed += step
+        # 转向时相机绕车体中心摆动，掉一次头就会移动二十多厘米
+        if self._odo_yaw is not None:
+            b = math.radians(self._odo_yaw)
+            self.odo_x -= TURN_CENTER_M * (math.sin(a) - math.sin(b))
+            self.odo_y += TURN_CENTER_M * (math.cos(a) - math.cos(b))
+        self._odo_yaw = self.yaw
 
     def _calibrate_speed(self, zone: dict) -> None:
         """直行时比较“前沿实际靠近多少”和“里程估算走了多少”，修正车速系数。"""
@@ -948,6 +1105,8 @@ class Stage2Controller:
                 out.append(dict(d, full_sure=self.now - self.zone_full_t <= ZONE_SURE_S))
             else:
                 out.append(d)
+            if d is best and side is not None and set(sides) == {"full"}:
+                self.home_left = (sides[side], self.now, self.odo_path)
             if d is best and side is not None:
                 if set(sides) == {"full"}:
                     self.zone_full_t = self.now
@@ -976,6 +1135,102 @@ class Stage2Controller:
             self.hazard_mem = [h for h in self.hazard_mem if math.hypot(h[0] - wx, h[1] - wy) > 0.15]
             self.hazard_mem.append((wx, wy, self.now))
 
+    def _along_home(self, wx: float, wy: float) -> float:
+        """里程坐标沿“正对己方区”方向的位置。"""
+        h = math.radians(compute_home_zone_yaw(self.mcu_zone, self.alliance))
+        return -math.sin(h) * wx + math.cos(h) * wy
+
+    def _track_home_rim(self) -> None:
+        """由看到的任一安全区推算己方区前沿的位置；两个安全区的间距由规则图给定。"""
+        if self.now - self.yaw_jump_t < 0.20:
+            return
+        here = self._along_home(self.odo_x, self.odo_y)
+        for cid, turn in ((self.opponent_cid, 180.0), (self.home_cid, 0.0)):
+            zone = max(
+                (d for d in self.dets if int(d["cid"]) == cid),
+                key=lambda d: int(d["x2"]) - int(d["x1"]), default=None,
+            )
+            off = wrap_yaw_deg(self._off_axis_deg(self.yaw) - turn)
+            if zone is None or int(zone["y2"]) >= CLOSE_ZONE_Y2 or abs(off) > OBLIQUE_MAX_DEG:
+                continue
+            line = zone_front_line(zone, off)
+            gap = -line.depth((0.0, 0.0))
+            # 只露出一小条时，看到的多半是侧边而不是前沿，会把安全区算远
+            if line.span < RIM_MIN_SPAN_M or not 0.2 <= gap <= ZONE_GAP_M:
+                continue
+            rim = here + gap if turn == 0.0 else here - gap + ZONE_GAP_M
+            old = self.home_rim
+            fresh = old is not None and self.now - old[1] < 3.0 and self.odo_path - old[2] < 1.0
+            self.rim_jumps = self.rim_jumps + 1 if fresh and abs(rim - old[0]) > RIM_JUMP_M else 0
+            if self.rim_jumps == 0 or self.rim_jumps >= 6:    # 突跳要连续多帧一致才采信
+                self.home_rim, self.rim_jumps = (rim, self.now, self.odo_path), 0
+
+    def _zone_ahead_m(self, heading: float) -> float | None:
+        """沿 heading 方向到安全区前沿所在直线的距离；没有可信的参考时返回 None。"""
+        rim = self.home_rim
+        if rim is None or self.now - rim[1] > ZONE_SEEN_S or self.odo_path - rim[2] > ZONE_SEEN_M:
+            return None
+        gap = rim[0] - self._along_home(self.odo_x, self.odo_y)
+        c = math.cos(math.radians(self._off_axis_deg(heading)))
+        if abs(c) < 0.17:
+            return 9.0    # 几乎横着走，碰不到安全区
+        return (gap / c if c > 0.0 else (gap - ZONE_GAP_M) / c) - ZONE_DRIFT * (self.odo_path - rim[2])
+
+    def _track_items(self) -> None:
+        """记住安全区外物块的位置；转到别处后仍知道该往哪边找。"""
+        self.item_mem = [m for m in self.item_mem if self.now - m["t"] <= ITEM_MEMORY_S]
+        if self.now - self.yaw_jump_t < 0.20:
+            return
+        seen = []
+        for d in self.dets:
+            if int(d["cid"]) not in ITEM_CIDS or _in_any_zone(d, self.dets):
+                continue
+            pt = _ground(d)
+            if pt[0] <= 2.0:
+                x, y = self._to_world(pt)
+                seen.append(dict(cid=int(d["cid"]), x=x, y=y, t=self.now, skip=-1e9, miss=0))
+        kept = []
+        for m in self.item_mem:
+            match = next((
+                n for n in seen if n["cid"] == m["cid"] and math.hypot(n["x"] - m["x"], n["y"] - m["y"]) <= ITEM_MATCH_M
+            ), None)
+            if match is not None:
+                match["skip"] = max(match["skip"], m["skip"])
+                continue
+            dist, rel = self._item_polar(m)
+            if 0.40 <= dist <= 1.40 and abs(rel) <= 28.0:
+                m["miss"] += 1        # 应该看得见却没看见，多半已被推走
+            if m["miss"] < 8:
+                kept.append(m)
+        self.item_mem = kept + seen
+
+    def _item_polar(self, m: dict[str, float]) -> tuple[float, float]:
+        """记住的物块相对车的（距离, 方位偏角），左正右负。"""
+        dx, dy = m["x"] - self.odo_x, m["y"] - self.odo_y
+        return math.hypot(dx, dy), wrap_yaw_deg(math.degrees(math.atan2(-dx, dy)) - self.yaw)
+
+    def _wanted(self, cid: int) -> bool:
+        if cid == CID_HAZARD:
+            return False
+        if self.delivered_ordinary < 1:
+            return cid == CID_ORDINARY
+        return self.now >= self.bay_blocked.get(cid == CID_CASUALTY, -1e9)
+
+    def _recall_item(self) -> dict[str, float] | None:
+        """画面外最近的、值得去看的物块。"""
+        best = None
+        for m in self.item_mem:
+            dist, rel = self._item_polar(m)
+            if self._wanted(int(m["cid"])) and self.now >= m["skip"] and abs(rel) > 32.0:
+                if best is None or dist < best[0]:
+                    best = (dist, m)
+        return None if best is None else best[1]
+
+    def _skip_items_in_view(self) -> None:
+        for m in self.item_mem:
+            if abs(self._item_polar(m)[1]) <= 36.0:
+                m["skip"] = self.now + ITEM_SKIP_S
+
     def _turn_sweeps_hazard(self, goal_yaw: float, advance_m: float = 0.0) -> bool:
         """先直行 advance_m 再原地转到 goal_yaw，灰框是否会扫到记住的蓝块。"""
         a = math.radians(self.yaw)
@@ -992,17 +1247,31 @@ class Stage2Controller:
                 return True
         return False
 
-    def _wrong_item_ahead(self, zone: dict) -> bool:
-        """灰框前方、安全区前沿之外，是否有应该送进另一个舱的物块。"""
+    def _wrong_item_ahead(self, zone: dict) -> dict | None:
+        """返回会被一起顶进安全区、却不能与车上货物同趟的物块（蓝块由 _hazard_blocks_delivery 处理）。
+
+        首个绿块和伤员都必须单独转运，前面或车旁再带进任何一块，本轮就会结束；
+        运物资时则不能带进伤员。
+        """
         line = zone_front_line(zone, self._off_axis_deg(self.yaw))
-        casualty = self.carrying_cid == CID_CASUALTY
+        single = self.carrying_cid == CID_CASUALTY or self.delivered_ordinary < 1
         for d in self.dets:
             if int(d["cid"]) not in ITEM_CIDS or int(d["cid"]) == CID_HAZARD:
-                continue    # 蓝块由 _hazard_blocks_delivery 更严格地处理
-            pt = ground_point(_cx(d), float(d["y2"]))
-            if (int(d["cid"]) == CID_CASUALTY) != casualty and abs(pt[1]) <= FRONT_HALF_M and line.depth(pt) < 0.0:
-                return True
-        return False
+                continue
+            pt = _ground(d)
+            half = FRONT_HALF_M + (0.05 if int(d["cid"]) == CID_CASUALTY else 0.02)
+            # 压在围栏上的也会被一起推进去；斜着看时画面算出的前沿不准，里程推算认为还在外面的也算
+            outside = line.depth(pt) < 0.07 or (
+                self.home_rim is not None and self._along_home(*self._to_world(pt)) < self.home_rim[0]
+            )
+            if (single or int(d["cid"]) == CID_CASUALTY) and abs(pt[1]) <= half and outside:
+                return d
+        for m in self.item_mem:     # 贴在车旁、已出画面的物块会被车头两角顶着走
+            dist, rel = self._item_polar(m)
+            fwd, side = dist * math.cos(math.radians(rel)), -dist * math.sin(math.radians(rel))
+            if (single or m["cid"] in (CID_CASUALTY, CID_HAZARD)) and 0.0 < fwd <= SIDE_BLIND_M and abs(side) <= SIDE_HALF_M:
+                return {"cid": m["cid"], "x1": 640.0 + 1e3 * side, "x2": 640.0 + 1e3 * side, "y1": 700, "y2": 719}
+        return None
 
     def _frame_over_rim(self) -> bool:
         """灰框前端是否已伸到紫边上方。"""
@@ -1015,10 +1284,41 @@ class Stage2Controller:
         return ground_point(640.0, y)[0]
 
     def _zone_aim_x(self, zone: dict) -> float:
-        """目标舱中心；只看到半个舱又分不清左右时，先对着看到的部分靠近，不按左右舱比例瞄准。"""
-        if self._zone_side_unknown(zone):
+        """目标舱中心的横坐标。
+
+        框被画面切掉一侧时，按可见宽度的比例找舱中心会越瞄越偏（切得越多偏得越多，车跟着越转越歪，
+        最后推到区外），这时改用里程记住的安全区边角；没有边角可用再退回按画面瞄准。
+        """
+        unknown = self._zone_side_unknown(zone)
+        clipped = float(zone["x1"]) <= 4.0 or float(zone["x2"]) >= 1275.0
+        if unknown or (clipped and zone.get("div_xy") is None):
+            x = self._bay_aim_x()
+            if x is not None:
+                return x
+        if unknown:    # 分不清左右：先对着看到的部分靠近
             return 0.5 * (float(zone["x1"]) + float(zone["x2"]))
         return compute_safe_zone_aim_x(zone, self.carrying_cid or CID_ORDINARY)
+
+    def _home_corner(self) -> tuple[float, float] | None:
+        """里程坐标里己方区（前沿, 左边界）的位置；太久没看清就不可信。"""
+        rim, left = self.home_rim, self.home_left
+        if rim is None or left is None or any(
+            self.now - m[1] > CORNER_S or self.odo_path - m[2] > CORNER_M for m in (rim, left)
+        ):
+            return None
+        return rim[0], left[0]
+
+    def _bay_aim_x(self) -> float | None:
+        """按里程推算的目标舱中心在画面里的横坐标。"""
+        corner = self._home_corner()
+        if corner is None:
+            return None
+        bay = 0.75 if self.carrying_cid == CID_CASUALTY else 0.25
+        ahead = corner[0] + BAY_AIM_DEPTH_M - self._along_home(self.odo_x, self.odo_y)
+        side = corner[1] + bay * ZONE_WIDTH_M - self._home_lateral((0.0, 0.0))
+        a = math.radians(self._off_axis_deg(self.yaw))
+        fwd, right = ahead * math.cos(a) - side * math.sin(a), side * math.cos(a) + ahead * math.sin(a)
+        return None if fwd <= 0.15 else 640.0 + FOCAL_PX * right / fwd
 
     def _zone_side_unknown(self, zone: dict) -> bool:
         return zone.get("half") is None and zone_is_partial(
@@ -1028,55 +1328,166 @@ class Stage2Controller:
     # ------------------------------------------------------------------
     # Safe-ramming checks
     # ------------------------------------------------------------------
-    def _far_home_background(self, pile_y2: int, *, active: bool = False) -> bool:
-        """True only when own safe zone is visually confirmed far in background
-        (y2 < 270 to enter, hysteresis < 315 while actively ramming) and pile is close."""
-        home_zones = [d for d in self.dets if int(d["cid"]) == self.home_cid]
-        max_home_y2 = 315 if active else 270
-        min_pile_y2 = 420 if active else 480
-        return (
-            bool(home_zones)
-            and max(int(d["y2"]) for d in home_zones) < max_home_y2
-            and pile_y2 >= min_pile_y2
-        )
+    def _ram_room(self, heading: float, pile_x: float, dist: float) -> float | None:
+        """正前方 dist 处到安全区前沿还有多远。画面里看得见就用画面，看不见用里程推算，取较小者。"""
+        rooms = [
+            ground_point(640.0, float(z["y2"]))[0] - dist
+            for z in self.dets
+            if int(z["cid"]) in ZONE_CIDS and float(z["x1"]) - 220.0 <= pile_x <= float(z["x2"]) + 220.0
+        ]
+        ahead = self._zone_ahead_m(heading)
+        if ahead is not None:
+            rooms.append(ahead - dist)
+        if not rooms:
+            off = abs(self._off_axis_deg(heading))
+            return None if off < 22.0 or off > 158.0 else 9.0    # 正对某个安全区却不知道多远，不冒险
+        return min(rooms)
 
-    def _ram_unsafe(
-        self, aim_yaw: float, pile_x: float, pile_y2: int, *, allow_soft: bool = False, active: bool = False
-    ) -> bool:
+    def _ram_depth(self, heading: float, pile_x: float, pile_y2: float, want: float) -> float | None:
+        """允许插入物块堆的深度；离安全区太近、或不知道离多远时返回 None。"""
         if self.opponent_ahead:
+            return None
+        here = ground_point(pile_x, pile_y2)
+        room = self._ram_room(heading, pile_x, here[0])
+        if room is None:
+            return None
+        blue = any(int(d["cid"]) == CID_HAZARD and math.dist(_ground(d), here) <= 0.35 for d in self.dets)
+        depth = min(want, room - (RAM_ROOM_BLUE_M if blue else RAM_ROOM_M))
+        return depth if depth >= RAM_MIN_M else None
+
+    def _ram_guarded(self, heading: float, pile_x: float) -> bool:
+        """冲撞途中的硬保护：不管物块堆在哪，相机离安全区前沿都不得小于 RAM_STOP_M。"""
+        room = self._ram_room(heading, pile_x, 0.0)
+        return self.opponent_ahead or room is None or room < RAM_STOP_M
+
+    def _near_zone_stop(self, pwm: int) -> bool:
+        """再往前（或往后）走就会把物块顶进安全区。
+
+        倒车看不见身后，抓取时低头也看不见安全区，所以按里程推算。只有正对己方区送货时不受限制。
+        """
+        if pwm > 0:
+            if self.state == "DELIVER" and self.phase in ("APPROACH_ZONE", "RAMP_PUSH", "BRUSH_IN", "DRAG_IN"):
+                return False    # BRUSH_IN、DRAG_IN 的行程在规划时已按离前沿的距离核对过
+            ahead = self._zone_ahead_m(self.yaw)
+            if not self.is_low_cam:    # 车轮打滑时里程会多算，看得见安全区就取两者中较近的
+                seen = []
+                for z in self.dets:
+                    if int(z["cid"]) in ZONE_CIDS:
+                        dist = ground_point(640.0, float(z["y2"]))[0]
+                        side = FOCAL_PX * (FRONT_HALF_M + 0.10) / dist    # 车身半宽再加一个物块
+                        if float(z["x1"]) - side <= 640.0 <= float(z["x2"]) + side:
+                            seen.append(dist)
+                ahead = min([a for a in (ahead, *seen) if a is not None], default=None)
+            limit = ROUTE_TURN_M - 0.06 if self.state == "DELIVER" else RAM_TIP_M + GRAB_ROOM_M
+        else:
+            ahead, limit = self._zone_ahead_m(wrap_yaw_deg(self.yaw + 180.0)), REAR_M + REAR_CLEAR_M
+        return ahead is not None and ahead <= limit
+
+    def _limit_near_zone(self, cmd: ControlCommand) -> ControlCommand:
+        if cmd.mode != CTRL_MODE_DRIVE_YAW or cmd.speed_pwm == 0 or not self._near_zone_stop(cmd.speed_pwm):
+            return cmd
+        return replace(cmd, mode=CTRL_MODE_STOP, speed_pwm=0, target_yaw_deg=self.yaw)
+
+    def _home_gap_m(self) -> float | None:
+        """相机到己方区前沿所在直线的距离，与车头朝向无关。"""
+        return self._zone_ahead_m(compute_home_zone_yaw(self.mcu_zone, self.alliance))
+
+    def _crowded(self, d: dict) -> bool:
+        """现在直接去框会不会混装：看眼前的邻块，也看刚才在这里框错过没有。"""
+        if needs_split(d, self.dets, self.delivered_ordinary < 1):
             return True
-        nom_home = compute_home_zone_yaw(self.mcu_zone, self.alliance)
-        if allow_soft and self._far_home_background(pile_y2, active=active):
-            return any(
-                int(d["cid"]) == self.opponent_cid
-                and max(240, pile_y2 - 240) <= int(d["y2"]) <= pile_y2 + 60
-                and abs(_cx(d) - pile_x) < 220.0
-                for d in self.dets
-            )
-        # Never ram toward near home zone or any opponent zone
-        if abs(wrap_yaw_deg(aim_yaw - nom_home)) < 22.0:
-            return True
-        return any(
-            int(d["cid"]) in ZONE_CIDS
-            and max(240, pile_y2 - 240) <= int(d["y2"]) <= pile_y2 + 60
-            and abs(_cx(d) - pile_x) < 220.0
-            for d in self.dets
+        x, y = self._to_world(_ground(d))
+        return any(math.hypot(h[0] - x, h[1] - y) <= TOUCH_BLUE_M for h in self.hazard_mem) or any(
+            self.now - p[2] <= TANGLE_S and math.hypot(p[0] - x, p[1] - y) <= TOUCH_BLUE_M for p in self.tangled
         )
 
-    def _is_isolated_single(self, target: dict) -> bool:
-        return not any(
-            o is not target
-            and int(o["cid"]) in ITEM_CIDS
-            and bbox_center_distance(target, o) <= 170.0
-            and abs(int(o["y2"]) - int(target["y2"])) <= 95
-            for o in self.dets
+    def _worth_grabbing(self, d: dict) -> bool:
+        """挤着的物块原则上不去框；只有这里已反复撞过仍没散开、且旁边没有蓝块时才试一次。"""
+        blue = any(int(o["cid"]) == CID_HAZARD and _gap(d, o) <= TOUCH_BLUE_M for o in self.dets)
+        return not blue and self._spot_rams(_cx(d), float(d["y2"])) >= RAM_SPOT_MAX
+
+    def _note_tangle(self) -> None:
+        """记下灰框正前方这个位置，下次先撞散再抓。"""
+        self.tangled = [p for p in self.tangled if self.now - p[2] <= TANGLE_S]
+        self.tangled.append((*self._to_world((RAM_TIP_M, 0.0)), self.now))
+
+    def _spot_rams(self, pile_x: float, pile_y2: float) -> int:
+        x, y = self._to_world(ground_point(pile_x, pile_y2))
+        self.ram_spots = [p for p in self.ram_spots if self.now - p[2] <= RAM_SPOT_S]
+        return sum(math.hypot(p[0] - x, p[1] - y) <= RAM_SPOT_M for p in self.ram_spots)
+
+    def _piles(self) -> list[tuple[float, float, str]]:
+        """画面里需要撞开的物块堆（cx, y2, 类型）：先是大片连通的大堆，再是由近到远挤在一起的几块。"""
+        out = []
+        big = detect_ram_cluster(self.cv_blobs)
+        if big is not None:
+            out.append((big[0], float(big[1]), "mid" if self.opening_done else "deep"))
+        groups = []
+        # 回舱路被堵，或看了两处仍不知道哪里有要找的物块：两三块挤在一起也去撞开，
+        # 要找的往往压在堆里或被挡在后面，原地转圈看不到（20:07 日志里这种画面占了 18 秒）
+        dig = self.now < self.path_blocked_t or (
+            self.fruitless_sweeps >= DIG_AFTER_LOOKS
+            and not any(self._wanted(int(m["cid"])) and self.now >= m["skip"] for m in self.item_mem)
         )
+        for g in item_clusters(self.dets):
+            wanted = [d for d in g if int(d["cid"]) != CID_HAZARD and self._wanted(int(d["cid"]))]
+            # 抓取时因为挨着蓝块而不敢下手的，也要算进来，否则既不抓也不撞，只剩原地转圈
+            if not (len(g) >= (2 if dig else 4) or (wanted and (
+                len(g) >= 2 or self._crowded(wanted[0]) or _near_blue_corridor(wanted[0], self.dets)
+            ))):
+                continue
+            y2 = float(max(int(d["y2"]) for d in g))
+            groups.append((sum(_cx(d) for d in g) / len(g), y2, "mid" if len(g) >= 5 else "split"))
+        return out + sorted(groups, key=lambda g: -g[1])
+
+    def _try_ram(self, *, big_only: bool = False) -> ControlCommand | None:
+        """挑一个能安全撞的物块堆开始对准；没有就返回 None。"""
+        if self.ram_count >= RAM_MAX:
+            return None
+        for x, y2, kind in self._piles():
+            if big_only and kind == "split":
+                continue
+            if self._spot_rams(x, y2) >= RAM_SPOT_MAX:
+                continue
+            err = x - 640.0
+            turn = abs(err) > 40.0
+            aim = wrap_yaw_deg(self.yaw + (_aim_turn_delta(err) if turn else 0.0))
+            bearing = wrap_yaw_deg(self.yaw - AIM_YAW_DEG_PER_PX * err)
+            if any(self.now < t and abs(wrap_yaw_deg(bearing - b)) <= RAM_BLOCK_DEG for t, b in self.ram_block):
+                continue
+            want = {"deep": RAM_DEEP_M, "mid": RAM_MID_M}.get(kind, RAM_SPLIT_M)
+            if self._ram_depth(bearing, x, y2, want) is None:
+                continue
+            self.heading, self.last_pile, self.last_seen_t = aim, (x, int(y2)), self.now
+            self.ram_kind, self.ram_bearing, self.ram_depth_m, self.ram_hit = kind, bearing, want, False
+            self.ram_from = bearing
+            # 尖角在同一处撞了几次还没散开：抬框换推板顶进去再左右摆，靠两侧凸出的边角拨开
+            self.ram_plate = self._spot_rams(x, y2) >= RAM_SPOT_MAX - 1
+            self.soft_ram = self._soft_ram(bearing, x, y2)
+            return self._enter("RAM", "AIM", "pile_detected", 0.95, yaw=aim, turn=turn)
+        return None
+
+    def _soft_ram(self, heading: float, pile_x: float, pile_y2: float) -> bool:
+        off = abs(self._off_axis_deg(heading))
+        room = self._ram_room(heading, pile_x, ground_point(pile_x, pile_y2)[0])
+        return off < 30.0 or off > 150.0 or room is None or room < 1.0
 
     # ------------------------------------------------------------------
     # State 1: SCAN
     # ------------------------------------------------------------------
     def _rescan(self, reason: str) -> ControlCommand:
-        return self._enter("SCAN", "", reason)
+        return self._enter("SCAN", "LOOK", reason, LOOK_S)
+
+    def _pick_target(self, current: dict | None = None) -> tuple[dict | None, bool]:
+        """返回（抓取目标, 是否干净）。旁边没有挤着别的物块才算干净，挤在一起的只作备选。"""
+        need_green = self.delivered_ordinary < 1
+        clean = choose_target(
+            self.dets, need_green, current,
+            skip=lambda d: self._is_avoided(d) or self._crowded(d),
+        )
+        if clean is not None:
+            return clean, True
+        return choose_target(self.dets, need_green, current, skip=self._is_avoided), False
 
     def _turn_away_rescan(self, reason: str, delta_deg: float = 45.0) -> ControlCommand:
         """Rotate to a fresh side angle instead of bouncing into the same blocked heading."""
@@ -1092,6 +1503,9 @@ class Stage2Controller:
         ):
             return True    # 目标舱门口有蓝块，先送另一个舱
         b = self._bearing(d)
+        ahead = self._zone_ahead_m(b)
+        if ahead is not None and ahead - _ground(d)[0] < GRAB_ROOM_M:
+            return True    # 从这个方向抓会冲到安全区边上，换个角度再抓
         return any(
             self.now < until and abs(wrap_yaw_deg(b - ref)) <= LOSS_BEARING_DEG
             for until, ref in self._avoid
@@ -1106,17 +1520,56 @@ class Stage2Controller:
         self._loss_log.append((self.now, bearing))
 
     def _start_relocate(self, *, forced: bool = False) -> ControlCommand:
-        """交替朝场地远端和己方一侧挪一小段，换个视角；forced 时途中不重新锁定目标。"""
+        """挪一小段换个视角；forced 时途中不重新锁定目标。"""
         self.relocate_forced = forced
-        home = compute_home_zone_yaw(self.mcu_zone, self.alliance)
-        self.heading = wrap_yaw_deg(home + (180.0 if self.relocate_count % 2 == 0 else 0.0))
+        self.heading = self._relocate_heading()
         self.relocate_count += 1
         self.fruitless_sweeps = 0
         return self._enter("SCAN", "MOVE_TURN", "relocate_turn", 2.5, yaw=self.heading, turn=True)
 
+    def _relocate_heading(self) -> float:
+        """优先朝记住的物块走；物块就在旁边却动不了手时，斜着绕开换角度；什么都没记住就往场地中间走。
+
+        前面有蓝块的方向走不出去（刚起步就会停），换下一个候选方向，免得在原地来回转头。
+        """
+        home = compute_home_zone_yaw(self.mcu_zone, self.alliance)
+        away = wrap_yaw_deg(home + 180.0)
+        near = min(
+            (self._item_polar(m) for m in self.item_mem if self._wanted(int(m["cid"]))),
+            default=None,
+        )
+        roomy = lambda h: self._zone_ahead_m(h) or 0.0
+        goals = []
+        if near is not None:
+            bearing = wrap_yaw_deg(self.yaw + near[1])
+            if near[0] >= 0.90:
+                goals.append(bearing)
+            # 两个绕行方向里先选前方空地更大的那个
+            goals += sorted((wrap_yaw_deg(bearing + a) for a in (70.0, -70.0)), key=roomy, reverse=True)
+        ahead = self._zone_ahead_m(home)
+        homeward = self.relocate_count % 2 == 1
+        if ahead is not None and abs(ahead - 0.5 * ZONE_GAP_M) > 0.25:
+            homeward = ahead > 0.5 * ZONE_GAP_M
+        goals += [home, away] if homeward else [away, home]
+        goals += [wrap_yaw_deg(home + a) for a in (90.0, -90.0)]
+        return next((h for h in goals if not self._blue_on_path(h)), goals[0])
+
+    def _blue_on_path(self, heading: float) -> bool:
+        """朝 heading 直行一小段会不会碰到记住的蓝块。"""
+        for m in self.item_mem:
+            if m["cid"] != CID_HAZARD:
+                continue
+            dist, rel = self._item_polar(m)
+            a = math.radians(wrap_yaw_deg(self.yaw + rel - heading))
+            if 0.0 < dist * math.cos(a) <= RELOCATE_LOOK_M and abs(dist * math.sin(a)) <= ROUTE_HALF_M:
+                return True
+        return False
+
     def _relocate_blocked(self) -> bool:
-        return self.opponent_ahead or _hazard_blocks_delivery(self.dets) or any(
-            int(d["cid"]) in ZONE_CIDS and int(d["y2"]) >= 400 for d in self.dets
+        ahead = self._zone_ahead_m(self.heading)
+        return self.opponent_ahead or _hazard_blocks_delivery(self.dets) or (
+            ahead < RAM_STOP_M if ahead is not None
+            else any(int(d["cid"]) in ZONE_CIDS and int(d["y2"]) >= 400 for d in self.dets)
         )
 
     def _step_relocate(self) -> ControlCommand:
@@ -1132,40 +1585,19 @@ class Stage2Controller:
     def _step_scan(self) -> ControlCommand:
         if self.relocate_forced and self.phase in ("MOVE_TURN", "MOVE"):
             return self._step_relocate()
-        # Finish any intentional turn-away sweep before re-triggering RAM/APPROACH on the same angle
-        if self.phase == "TURN" and self.reason == "target_near_blue":
-            if not self.expired and abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
-                return self._cmd(yaw=self.heading, turn=True)
-            return self._enter("SCAN", "LOOK", "scan_settle", 0.12)
-
         need_green = self.delivered_ordinary < 1
         if (
             need_green and self.green_unverified and self.phase == "LOOK" and self.expired
             and self.now - self.green_unverified_t >= REVISIT_WAIT_S
         ):
             return self._start_revisit()
-        goal = choose_target(self.dets, need_green, skip=self._is_avoided)
-        pile = detect_ram_cluster(self.cv_blobs) if self.needs_pile_blobs else None
-        # Rule: whenever a big pile is present in OpenCV view, DO NOT grab — KEEP RAMMING until scattered!
-        if pile is not None:
-            err = pile[0] - 640.0
-            aim = wrap_yaw_deg(self.yaw + (_aim_turn_delta(err) if abs(err) > 40.0 else 0.0))
-            blocked = (
-                self.ram_block is not None
-                and self.now < self.ram_block[0]
-                and abs(wrap_yaw_deg(aim - self.ram_block[1])) <= RAM_BLOCK_DEG
-            )
-            if not blocked and not self._ram_unsafe(aim, pile[0], pile[1], allow_soft=True):
-                self.heading = aim
-                self.last_pile = pile
-                self.last_seen_t = self.now
-                self.is_mid_ram = self.opening_done
-                self.soft_ram = self._ram_unsafe(aim, pile[0], pile[1], allow_soft=False)
-                return self._enter(
-                    "RAM", "AIM", "pile_detected", 0.95, yaw=aim, turn=abs(err) > 40.0
-                )
-
-        if goal is not None and not self.opponent_ahead:
+        # 顺序：大堆先撞开；有干净目标就去抓；只剩挤在一起的先撞散；实在撞不了才去抓挤着的
+        goal, clean = self._pick_target()
+        # 刚因为路被堵而没送成：先把挡路的撞散再抓，否则只会抱着同一块再绕一遍
+        ram = self._try_ram(big_only=clean and self.now >= self.path_blocked_t)
+        if ram is not None:
+            return ram
+        if goal is not None and not self.opponent_ahead and (clean or self._worth_grabbing(goal)):
             return self._start_approach(goal)
 
         if self.phase in ("MOVE_TURN", "MOVE"):
@@ -1179,7 +1611,17 @@ class Stage2Controller:
             return self._cmd()
         if self.deadline is None or self.expired:
             self.fruitless_sweeps += 1
-            if self.fruitless_sweeps > SWEEPS_BEFORE_MOVE:
+            self._skip_items_in_view()
+            recall = self._recall_item()
+            if recall is not None and self.fruitless_sweeps <= SWEEPS_BEFORE_MOVE:
+                rel = self._item_polar(recall)[1]
+                self.heading = wrap_yaw_deg(self.yaw + rel)
+                return self._enter(
+                    "SCAN", "TURN", "recall_item", 0.6 + abs(rel) / 60.0, yaw=self.heading, turn=True
+                )
+            # 要找的物块都看过了却没法下手，继续转圈没有意义，直接换位置
+            stuck_here = self.fruitless_sweeps >= 2 and any(self._wanted(int(m["cid"])) for m in self.item_mem)
+            if self.fruitless_sweeps > SWEEPS_BEFORE_MOVE or stuck_here:
                 if need_green and self.green_unverified:
                     return self._start_revisit()
                 return self._start_relocate()
@@ -1193,84 +1635,126 @@ class Stage2Controller:
     def _abort_ram_near_zone(self) -> ControlCommand:
         """撞向安全区有风险：原地改抓零散块，不再转开 45 度丢掉眼前的物块。"""
         self.opening_done = True
-        self.ram_block = (self.now + RAM_BLOCK_S, self.heading)
+        self.ram_block = [b for b in self.ram_block if self.now < b[0]]
+        self.ram_block += [(self.now + RAM_BLOCK_S, b) for b in (self.ram_bearing, self.ram_from)]
         return self._rescan("ram_zone_guard")
 
+    def _ram_nose_m(self) -> float:
+        """相机到最先碰到物块的部位的距离。"""
+        return PUSHER_M if self.ram_plate else RAM_TIP_M
+
+    def _ram_pwm(self) -> int:
+        return SOFT_RAM_PWM if self.soft_ram else (RAM_PWM if self.ram_kind == "deep" else MID_RAM_PWM)
+
+    def _tracked_pile(self) -> tuple[float, int] | None:
+        """在当前画面里找到正在撞的那一堆；撞的过程中它会散开，因此单块也算。"""
+        want_x = 640.0 + wrap_yaw_deg(self.yaw - self.ram_bearing) / AIM_YAW_DEG_PER_PX
+        big = detect_ram_cluster(self.cv_blobs)
+        if big is not None and self.ram_kind != "split" and abs(big[0] - want_x) <= 300.0:
+            return big
+        groups = [
+            (sum(_cx(d) for d in g) / len(g), max(int(d["y2"]) for d in g)) for g in item_clusters(self.dets)
+        ]
+        groups = [g for g in groups if abs(g[0] - want_x) <= 160.0 and g[1] >= self.last_pile[1] - 60]
+        return min(groups, key=lambda g: abs(g[0] - want_x), default=None)
+
     def _step_ram(self) -> ControlCommand:
-        pile = detect_ram_cluster(self.cv_blobs)
-        charge_pwm = SOFT_RAM_PWM if self.soft_ram else (MID_RAM_PWM if self.is_mid_ram else RAM_PWM)
-        charge_through_s = SOFT_RAM_S if self.soft_ram else (MID_RAM_CHARGE_S if self.is_mid_ram else RAM_CHARGE_S)
-        max_dur = 1.35 if self.soft_ram else (1.50 if self.is_mid_ram else 1.95)
+        """AIM 对准 -> CHARGE 按距离撞入 -> BRAKE -> SHAKE 左右摆开 -> BACK 退一小段。"""
+        if self.phase in ("AIM", "CHARGE") and not self.ram_hit:
+            pile = self._tracked_pile()
+            if pile is not None:
+                self.last_pile, self.last_seen_t = pile, self.now
+                self.ram_bearing = wrap_yaw_deg(self.yaw - AIM_YAW_DEG_PER_PX * (pile[0] - 640.0))
+        else:
+            pile = None
 
         if self.phase == "AIM":
             if self.expired:
                 self.opening_done = True
                 return self._rescan("ram_aim_timeout")
-            if pile is not None and self._ram_unsafe(self.heading, pile[0], pile[1], allow_soft=True, active=True):
+            if pile is not None and self._ram_depth(self.ram_bearing, pile[0], pile[1], self.ram_depth_m) is None:
                 return self._abort_ram_near_zone()
             if abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
                 return self._cmd(yaw=self.heading, turn=True)
             if pile is None or self.now < self.t0 + 0.30:
                 return self._cmd()
-            self.ram_through_t = None
-            self.opening_done = True
-            self.last_pile = pile
-            self.last_seen_t = self.now
-            self.soft_ram = self._ram_unsafe(self.heading, pile[0], pile[1], allow_soft=False, active=True)
-            charge_pwm = SOFT_RAM_PWM if self.soft_ram else (MID_RAM_PWM if self.is_mid_ram else RAM_PWM)
-            max_dur = 1.35 if self.soft_ram else (1.50 if self.is_mid_ram else 1.95)
-            return self._enter(
-                "RAM",
-                "CHARGE",
-                "soft_ram_charge" if self.soft_ram else ("mid_ram_charge" if self.is_mid_ram else "ram_charge"),
-                max_dur,
-                pwm=charge_pwm,
-                yaw=self.heading,
-            )
+            return self._start_charge(pile)
 
         if self.phase == "CHARGE":
-            if self.ram_through_t is None and not self.expired:
-                if pile is not None:
-                    self.last_pile = pile
-                    self.last_seen_t = self.now
-                    self.heading = _steer_heading(self.yaw, pile[0])
-                    self.soft_ram |= self._ram_unsafe(self.heading, pile[0], pile[1], allow_soft=False, active=True)
-                    charge_through_s = SOFT_RAM_S if self.soft_ram else (MID_RAM_CHARGE_S if self.is_mid_ram else RAM_CHARGE_S)
-                    if pile[1] >= 460 or self.soft_ram:
-                        self.ram_through_t = self.now + charge_through_s
-                    if self.ram_through_t is not None:
-                        self.deadline = min(self.t0 + max_dur, self.ram_through_t)
-                    else:
-                        self.deadline = self.t0 + max_dur
-                else:
-                    self.deadline = min(self.deadline or (self.t0 + max_dur), self.last_seen_t + 0.25)
-
-            ref_pile = pile if pile is not None else self.last_pile
-            if any(
-                self._ram_unsafe(y, ref_pile[0], ref_pile[1], allow_soft=True, active=True)
-                for y in (self.yaw, self.heading)
-            ):
-                return self._abort_ram_near_zone()
-            if self.deadline is not None and self.now < self.deadline:
-                charge_pwm = SOFT_RAM_PWM if self.soft_ram else (MID_RAM_PWM if self.is_mid_ram else RAM_PWM)
-                return self._cmd(pwm=charge_pwm, yaw=self.heading)
-            if self.ram_through_t is None or self.ram_through_t > (self.deadline or 0.0):
-                return self._rescan("ram_pile_lost")
-            # Count ONLY completed push-through rams (never 40ms aborted guards!)
-            self.ram_count += 1
-            self.fruitless_sweeps = 0
-            return self._enter("RAM", "BRAKE", "ram_charge_done", 0.15)
+            return self._step_charge(pile)
 
         if self.phase == "BRAKE":
             if not self.expired:
                 return self._cmd()
-            self.heading = self.yaw
-            return self._enter("RAM", "BACK", "ram_back", 0.80, pwm=-10500, yaw=self.heading)
+            if self.ram_kind != "split" or self.ram_plate:
+                side = 1.0 if self.ram_count % 2 else -1.0
+                self.shake_goals = [wrap_yaw_deg(self.yaw + a * SHAKE_DEG) for a in (side, -side)]
+            return self._next_shake()
+
+        if self.phase == "SHAKE":
+            if not self.expired and abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
+                return self._cmd(yaw=self.heading, turn=True)
+            return self._next_shake()
 
         # RAM:BACK
-        if self.expired:
+        if self.expired or self.ram_back_m - self.odo_signed >= RAM_BACK_M or self._near_zone_stop(-1):
             return self._rescan("ram_done")
         return self._cmd(pwm=-10500, yaw=self.heading)
+
+    def _start_charge(self, pile: tuple[float, int]) -> ControlCommand:
+        self.opening_done = True
+        depth = self._ram_depth(self.ram_bearing, pile[0], pile[1], self.ram_depth_m)
+        if depth is None:
+            return self._abort_ram_near_zone()
+        dist = ground_point(*pile)[0]
+        self.ram_spots.append((*self._to_world(ground_point(*pile)), self.now))
+        self.ram_depth_m = depth
+        self.ram_left_m = max(0.0, dist - self._ram_nose_m()) + depth
+        self.ram_odo = self.odo_signed
+        self.soft_ram = self._soft_ram(self.ram_bearing, pile[0], pile[1])
+        speed = self._ram_pwm() * ODOM_MPS_PER_PWM * self.speed_scale
+        reason = "soft_ram_charge" if self.soft_ram else ("ram_charge" if self.ram_kind == "deep" else "mid_ram_charge")
+        return self._enter(
+            "RAM", "CHARGE", reason, 0.50 + 1.35 * self.ram_left_m / speed, pwm=self._ram_pwm(), yaw=self.heading
+        )
+
+    def _step_charge(self, pile: tuple[float, int] | None) -> ControlCommand:
+        self.ram_left_m -= self.odo_signed - self.ram_odo
+        self.ram_odo = self.odo_signed
+        if pile is not None:
+            dist = ground_point(*pile)[0]
+            self.ram_left_m = max(0.0, dist - self._ram_nose_m()) + self.ram_depth_m
+            self.heading = _steer_heading(self.yaw, pile[0])
+        self.ram_hit = self.ram_hit or self.ram_left_m <= self.ram_depth_m + 0.06
+        if self._ram_guarded(self.yaw, 640.0) or self._ram_guarded(self.heading, float(self.last_pile[0])):
+            return self._finish_charge() if self.ram_hit else self._abort_ram_near_zone()
+        if not self.ram_hit:
+            if self.now - self.last_seen_t > 0.30 and self.ram_left_m > self.ram_depth_m + 0.30:
+                return self._rescan("ram_pile_lost")
+            # 走近后发现旁边已有干净目标，就直接去抓
+            if self.ram_kind == "split" and self.last_pile[1] < CAM_DOWN_Y2 - 40:
+                goal, clean = self._pick_target()
+                if clean and int(goal["y2"]) >= 400 and abs(_cx(goal) - 640.0) <= 220.0:
+                    return self._start_approach(goal)
+            if self.expired:
+                return self._rescan("ram_pile_lost")
+        elif self.expired or self.ram_left_m <= abs(self.v_est) * ODOM_COAST_S:
+            return self._finish_charge()
+        return self._cmd(pwm=self._ram_pwm(), yaw=self.heading)
+
+    def _finish_charge(self) -> ControlCommand:
+        self.ram_count += 1
+        self.path_blocked_t = -1e9
+        self.fruitless_sweeps = 0
+        return self._enter("RAM", "BRAKE", "ram_charge_done", 0.15)
+
+    def _next_shake(self) -> ControlCommand:
+        if self.shake_goals:
+            self.heading = self.shake_goals.pop(0)
+            limit = SHAKE_S if self.shake_goals else 1.5 * SHAKE_S    # 第二下要从一侧摆到另一侧
+            return self._enter("RAM", "SHAKE", "ram_shake", limit, yaw=self.heading, turn=True)
+        self.heading, self.ram_back_m = self.yaw, self.odo_signed
+        return self._enter("RAM", "BACK", "ram_back", RAM_BACK_MAX_S, pwm=-10500, yaw=self.heading)
 
     # ------------------------------------------------------------------
     # State 3: APPROACH
@@ -1295,11 +1779,31 @@ class Stage2Controller:
             self._note_target_loss(self.target_bearing)
             return self._rescan("approach_timeout")
 
-        need_green = self.delivered_ordinary < 1
-        d = choose_target(self.dets, need_green, self.target, skip=self._is_avoided)
+        d, clean = self._pick_target(self.target)
+        if d is None or (not clean and int(d["y2"]) >= 380):
+            ram = self._try_ram()    # 近看发现目标贴着蓝块或挤着别的物块：先撞开，不转走
+            if ram is not None:
+                return ram
+            seen = d
+            if seen is None and self.target is not None:    # 目标还在画面里，只是现在不能抓
+                seen = min(
+                    (
+                        o for o in self.dets
+                        if o["cid"] == self.target["cid"] and bbox_center_distance(o, self.target) <= TARGET_MATCH_PX
+                    ),
+                    key=lambda o: bbox_center_distance(o, self.target), default=None,
+                )
+            blocked = seen is not None and (
+                not self._worth_grabbing(seen) if d is not None else _near_blue_corridor(seen, self.dets)
+            )
+            if blocked:    # 眼下既抓不了也撞不了，过一会儿再来
+                x, y = self._to_world(_ground(seen))
+                for m in self.item_mem:
+                    if math.hypot(m["x"] - x, m["y"] - y) <= 2.0 * ITEM_MATCH_M:
+                        m["skip"] = self.now + ITEM_SKIP_S
+                self._avoid.append((self.now + ITEM_SKIP_S, self._bearing(seen)))
+                return self._rescan("target_near_blue")
         if d is None:
-            if self.target is not None and _near_blue_corridor(self.target, self.dets):
-                return self._turn_away_rescan("target_near_blue", 35.0)
             if self.now >= self.last_seen_t + 0.15:
                 self._note_target_loss(self.target_bearing)
                 return self._rescan("target_lost")
@@ -1361,7 +1865,7 @@ class Stage2Controller:
         inside = [
             int(d["cid"])
             for d in self.dets
-            if int(d["cid"]) in ITEM_CIDS and in_gray_pocket(d, closed=closed)
+            if int(d["cid"]) in ITEM_CIDS and (in_closed_box(d) if closed else in_gray_pocket(d, closed=False))
         ]
         # Hard safety rule: ANY light-blue hazard inside pocket -> immediately open 63 deg & RECOVER!
         if CID_HAZARD in inside:
@@ -1396,7 +1900,12 @@ class Stage2Controller:
             self.grab_invalid_hits = 0
             self.deliver_retries = 0
             self.deliver_detours = 0
+            self.carry_t = self.now
+            self.brush_count = 0
+            self.route_legs = 0
             self.repush_count = 0
+            self.drag_count = 0
+            self.credited = False
             self.revisiting = False
             self.clear_moves = 0
             self.side_step_m = 0.0
@@ -1408,6 +1917,11 @@ class Stage2Controller:
             self.illegal_streak = 0
             self.carrying_cid = cargo
             self.carrying_cids = tuple(sorted(set(inside)))
+            # 框里的物块跟着车走，从记忆里去掉，免得当成留在原地的
+            self.item_mem = [
+                m for m in self.item_mem
+                if abs(self._item_polar(m)[1]) > 20.0 or self._item_polar(m)[0] > FRAME_TIP_M
+            ]
             return self._start_deliver("carry_confirmed")
         self.grab_prev_cargo = cargo
         return self._cmd()
@@ -1446,7 +1960,9 @@ class Stage2Controller:
             if abs(wrap_yaw_deg(new_yaw - self.home_zone_yaw)) > hold_deg:
                 self.home_zone_yaw = new_yaw
 
-    def _start_deliver(self, reason: str, *, aim_override: float | None = None) -> ControlCommand:
+    def _start_deliver(
+        self, reason: str, *, aim_override: float | None = None, direct: bool = False
+    ) -> ControlCommand:
         nom_home = compute_home_zone_yaw(self.mcu_zone, self.alliance)
         if aim_override is not None and abs(wrap_yaw_deg(aim_override - nom_home)) <= HOME_YAW_CLAMP_DEG:
             self.home_zone_yaw = wrap_yaw_deg(aim_override)
@@ -1472,15 +1988,102 @@ class Stage2Controller:
             for pwm, dist in ((RETREAT_PWM, -0.35), (DRIVE_PWM, 0.30)):
                 if pwm > 0 and (self.opponent_ahead or _hazard_blocks_delivery(self.dets)):
                     continue
+                if pwm < 0:
+                    behind = self._zone_ahead_m(wrap_yaw_deg(self.yaw + 180.0))
+                    if behind is not None and behind < REAR_M + REAR_CLEAR_M - dist:
+                        continue    # 身后就是安全区，倒车会把东西顶进去
                 if not self._turn_sweeps_hazard(self.home_zone_yaw, dist):
                     self.clear_moves += 1
                     self.clear_pwm, self.heading = pwm, self.yaw
                     return self._enter(
                         "DELIVER", "CLEAR", "clear_hazard_sweep", CLEAR_S, pwm=pwm, yaw=self.heading
                     )
+        leg = None if direct or self.revisiting or self.route_legs >= DETOUR_LIMIT else self._plan_leg()
+        if leg is not None:
+            self.route_legs += 1
+            return self._start_leg(leg, "route_leg")
         return self._enter(
             "DELIVER", "TURN_HOME", reason, 3.0, yaw=self.home_zone_yaw, turn=True
         )
+
+    def _plan_leg(self) -> tuple[float, float] | None:
+        """规划回舱路线，避开蓝块和不能同趟的物块，先走到舱位正前方再转正。
+
+        返回应先走的一段（航向, 距离）；已在舱位前方或信息不够时返回 None，直接转向安全区。
+        """
+        rim, left = self.home_rim, self.home_left
+        if rim is None or left is None or any(
+            self.now - m[1] > ZONE_SEEN_S or self.odo_path - m[2] > ZONE_SEEN_M for m in (rim, left)
+        ):
+            return None
+        single = self.carrying_cid == CID_CASUALTY or self.delivered_ordinary < 1
+        # 换到“沿场地轴线 / 横向”坐标：u 朝己方区为正，v 朝右为正
+        h = math.radians(compute_home_zone_yaw(self.mcu_zone, self.alliance))
+        turn_uv = lambda x, y: (-math.sin(h) * x + math.cos(h) * y, math.cos(h) * x + math.sin(h) * y)
+        blocks = [
+            (*turn_uv(m["x"], m["y"]), ROUTE_BLUE_COST if m["cid"] == CID_HAZARD else ROUTE_ITEM_COST)
+            for m in self.item_mem if single or m["cid"] in (CID_CASUALTY, CID_HAZARD)
+        ]
+        here = turn_uv(self.odo_x, self.odo_y)
+        bay = left[0] + (0.75 if self.carrying_cid == CID_CASUALTY else 0.25) * ZONE_WIDTH_M
+
+        def cost(a: tuple[float, float], b: tuple[float, float], reach: float = FRAME_TIP_M) -> float:
+            """a 到 b 的路程，加上灰框和车身会碰到的物块的代价。"""
+            length = max(1e-6, math.dist(a, b))
+            cu, cv = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+            hit = sum(
+                c for u, v, c in blocks
+                if 0.0 < (u - a[0]) * cu + (v - a[1]) * cv < length + reach
+                and abs((v - a[1]) * cu - (u - a[0]) * cv) < ROUTE_HALF_M
+            )
+            return length + hit
+
+        # 舱位正前方被堵时，可以稍偏一点停，再斜着进舱
+        stands = [(rim[0] - ROUTE_STAND_M, bay + dv) for dv in (0.0, 0.12, -0.12, 0.24, -0.24)]
+        stands = [(g, cost(g, (rim[0], bay), 0.0) + abs(g[1] - bay)) for g in stands]
+
+        def turn_cost(heading: float) -> float:
+            return abs(wrap_yaw_deg(heading - self.yaw)) / 300.0
+
+        too_close = rim[0] - here[0] < ROUTE_TURN_M and abs(self._off_axis_deg(self.yaw)) > 45.0
+        best = (math.inf, None)
+        for goal, tail in stands:
+            span = math.dist(here, goal)
+            lean = math.degrees(math.atan2(here[1] - goal[1], goal[0] - here[0]))
+            heading = wrap_yaw_deg(math.degrees(h) + lean)
+            leg = (heading, min(span, 1.2))
+            if not too_close and (span <= ROUTE_LEGS[0] or abs(lean) <= AXIS_TURN_ERR_DEG):
+                leg = None    # 已在舱位前方，直接转向安全区
+            total = cost(here, goal) + tail + turn_cost(heading) - ROUTE_GAIN_M
+            if total < best[0]:
+                best = (total, leg)
+        for k in range(24):
+            lean = -180.0 + 15.0 * k           # 相对己方区方向，左正
+            cu, cv = math.cos(math.radians(lean)), -math.sin(math.radians(lean))
+            heading = wrap_yaw_deg(math.degrees(h) + lean)
+            for leg_m in ROUTE_LEGS:
+                end = (here[0] + leg_m * cu, here[1] + leg_m * cv)
+                gap = rim[0] - end[0]
+                if not ROUTE_TURN_M <= gap <= ZONE_GAP_M - 0.75 or abs(end[1] - left[0] - 0.5 * ZONE_WIDTH_M) > 1.15:
+                    continue
+                first = cost(here, end) + turn_cost(heading)
+                total = first + min(cost(end, goal) + tail for goal, tail in stands)
+                if total < best[0]:
+                    best = (total, (heading, leg_m))
+        self.route_cost = best[0]
+        return best[1]
+
+    def _blue_close_ahead(self) -> bool:
+        """正前方这一小段路上有蓝块，再走就会顶着它；更远的蓝块由路线规划避开。"""
+        return any(
+            int(d["cid"]) == CID_HAZARD and (pt := _ground(d))[0] <= FRAME_TIP_M + 0.12 and abs(pt[1]) <= FRONT_HALF_M
+            for d in self.dets
+        )
+
+    def _start_leg(self, leg: tuple[float, float], reason: str) -> ControlCommand:
+        self.heading, self.route_m = leg
+        limit = 0.6 + abs(wrap_yaw_deg(self.heading - self.yaw)) / 55.0
+        return self._enter("DELIVER", "DETOUR_TURN", reason, limit, yaw=self.heading, turn=True)
 
     def _start_revisit(self) -> ControlCommand:
         """首绿可能早已入舱只是没看清：找不到新绿块时回去复查，免得一直空转到终场。
@@ -1492,15 +2095,18 @@ class Stage2Controller:
         self.carrying_cid, self.carrying_cids = CID_ORDINARY, (CID_ORDINARY,)
         self.deliver_retries = self.deliver_detours = 0
         self.repush_count = self.clear_moves = 0
+        self.credited = False
         self.side_step_m = 0.0
         self.close_backoff_done = False
         self.revisiting = True
+        self.carry_t = self.now
         return self._start_deliver("revisit_first_green")
 
     def _start_load_check(self, reason: str) -> ControlCommand:
         """落框停车、低头确认物块还在框里，顺便看车旁有没有蓝块。"""
         if self.revisiting:
             return self._start_deliver(reason)    # 车上本来就没有物块，不用检查
+        self.load_reclosed = False
         self.load_empty_hits = 0
         self.grab_prev_cargo = None
         self.last_frame_t = -1.0
@@ -1517,13 +2123,13 @@ class Stage2Controller:
             int(d["cid"]) == CID_HAZARD and float(d.get("score") or 1.0) >= 0.25 and int(d["y2"]) >= 240
             for d in self.dets
         ):
-            self.load_checked_t = self.now
+            self.load_checked_t, self.load_checked_m = self.now, self.odo_path
             if any(in_gray_pocket(d, closed=True) for d in self.dets if int(d["cid"]) == CID_HAZARD):
                 return self._start_recover("blue_after_close")
             return self._handle_deliver_retry("hazard_beside", detour=True)
         inside = [
             int(d["cid"]) for d in self.dets
-            if int(d["cid"]) in ITEM_CIDS and in_gray_pocket(d, closed=True)
+            if int(d["cid"]) in ITEM_CIDS and in_closed_box(d)
         ]
         self.load_empty_hits = 0 if inside else self.load_empty_hits + 1
         if self.load_empty_hits >= LOAD_EMPTY_FRAMES:
@@ -1531,7 +2137,7 @@ class Stage2Controller:
             return self._rescan("load_lost")
         cargo = legal_load(inside, self.delivered_ordinary < 1)
         if cargo is not None and cargo == self.grab_prev_cargo:
-            self.load_checked_t = self.now
+            self.load_checked_t, self.load_checked_m = self.now, self.odo_path
             self.carrying_cid, self.carrying_cids = cargo, tuple(sorted(set(inside)))
             return self._start_deliver("load_confirmed")
         self.grab_prev_cargo = cargo
@@ -1539,12 +2145,21 @@ class Stage2Controller:
 
     def _handle_deliver_retry(self, reason: str, *, detour: bool = False) -> ControlCommand:
         """Retry delivery or detour; if retries exhausted, ALWAYS recover via RECOVER (never STOPPED)."""
+        if detour and self.phase == "APPROACH_ZONE" and self.brush_count < BRUSH_MAX:
+            plan = self._plan_brush(reason)
+            if plan is not None:
+                self.brush_count += 1
+                self.heading, self.route_m, self.brush_end = plan
+                self.back_from_t = self.now + (LOAD_CLOSE_S if self.plow_prelifted else 0.0)
+                self.load_reclosed = self.plow_prelifted
+                self.plow_prelifted = False
+                return self._enter("DELIVER", "BRUSH_AIM", f"brush_{reason}", 1.5, yaw=self.heading)
         if detour:
             self.deliver_detours += 1
         else:
             self.deliver_retries += 1
-        if self.deliver_retries > 2 or self.deliver_detours > 3:
-            if detour:
+        if self.deliver_retries > 2 or self.deliver_detours > DETOUR_LIMIT:
+            if reason.startswith("hazard"):
                 self.bay_blocked[self.carrying_cid == CID_CASUALTY] = self.now + BAY_BLOCK_S
             return self._start_recover(f"deliver_exhausted_{reason}", turn_away=True)
         self.heading = self.yaw
@@ -1553,13 +2168,83 @@ class Stage2Controller:
             blocker = max(
                 (d for d in self.dets if int(d["cid"]) == CID_HAZARD), key=lambda d: int(d["y2"]), default=None
             )
+            if reason == "wrong_item_ahead" and self.last_zone_box is not None:
+                blocker = self._wrong_item_ahead(self.last_zone_box) or blocker
             self.detour_sign = 1.0 if blocker is None or _cx(blocker) >= 640.0 else -1.0
         # 框抬着倒车会把物块留在原地：框没伸到紫边上方时，先落框再退
         wait = LOAD_CLOSE_S if self.plow_prelifted and not self._frame_over_rim() else 0.0
         self.back_from_t = self.now + wait
+        self.load_reclosed = wait > 0.0
         return self._enter(
             "DELIVER", phase, reason, back_s + wait, pwm=0 if wait else RETREAT_PWM, yaw=self.heading
         )
+
+    def _plan_brush(self, reason: str) -> tuple[float, float, float] | None:
+        """规划把舱门前的物块横着拨开，返回（贴近航向, 前进距离, 拨到的航向）；不安全就返回 None。"""
+        if self.home_rim is None or self._home_gap_m() is None or self.opponent_ahead:
+            return None
+        blue = reason.startswith("hazard")
+        front = [
+            pt for d in self.dets
+            if int(d["cid"]) in ITEM_CIDS and (int(d["cid"]) == CID_HAZARD) == blue
+            and abs((pt := _ground(d))[1]) <= ROUTE_HALF_M
+        ]
+        if not front:
+            return None
+        near = min(front)
+        px, py = self._to_world((near[0] + 0.03, near[1]))
+        a = math.radians(self.yaw)
+        cx, cy = self.odo_x + math.sin(a) * TURN_CENTER_M, self.odo_y - math.cos(a) * TURN_CENTER_M
+        span = math.hypot(px - cx, py - cy)
+        if span <= BRUSH_REACH_M:
+            return None    # 已经贴着灰框，转开时会往里带
+        bearing = math.degrees(math.atan2(-(px - cx), py - cy))
+        advance = math.sqrt(span ** 2 - BRUSH_SIDE_M ** 2) - math.sqrt(BRUSH_REACH_M ** 2 - BRUSH_SIDE_M ** 2)
+        lean = math.degrees(math.asin(BRUSH_SIDE_M / span))
+        outer = -1.0 if self.carrying_cid == CID_CASUALTY else 1.0    # 物资舱在左、伤员舱在右，都往外侧拨
+        for side in (outer, -outer):
+            head, end = wrap_yaw_deg(bearing - side * lean), wrap_yaw_deg(bearing + side * BRUSH_OUT_DEG)
+            h = math.radians(head)
+            nx, ny = cx - math.sin(h) * advance, cy + math.cos(h) * advance
+            if self.home_rim[0] - self._along_home(nx, ny) < BRUSH_TIP_M:
+                continue
+            low, high = sorted((0.0, wrap_yaw_deg(end - head)))
+            swept = [
+                m for m in self.item_mem
+                if math.hypot(m["x"] - nx, m["y"] - ny) <= SWEEP_RADIUS_M
+                and low - SWEEP_PAD_DEG
+                <= wrap_yaw_deg(math.degrees(math.atan2(-(m["x"] - nx), m["y"] - ny)) - head)
+                <= high + SWEEP_PAD_DEG
+            ]
+            if 0 < len(swept) < BRUSH_PILE and all(
+                self.home_rim[0] - self._along_home(m["x"], m["y"])
+                >= (BRUSH_ROOM_BLUE_M if m["cid"] == CID_HAZARD else BRUSH_ROOM_M)
+                for m in swept
+            ):
+                return head, advance, end
+        return None
+
+    def _finish_brush(self) -> ControlCommand:
+        """拨完后把记忆里的物块挪到灰框外侧的新位置，再转向安全区。"""
+        a = math.radians(self.yaw)
+        cx, cy = self.odo_x + math.sin(a) * TURN_CENTER_M, self.odo_y - math.cos(a) * TURN_CENTER_M
+        side = 1.0 if wrap_yaw_deg(self.brush_end - self.heading) >= 0.0 else -1.0
+        low, high = sorted((0.0, wrap_yaw_deg(self.brush_end - self.heading)))
+        b = math.radians(self.yaw + side * 14.0)
+
+        def moved(x: float, y: float) -> tuple[float, float]:
+            dist = math.hypot(x - cx, y - cy)
+            rel = wrap_yaw_deg(math.degrees(math.atan2(-(x - cx), y - cy)) - self.heading)
+            if dist > SWEEP_RADIUS_M or not low <= rel <= high + 14.0:
+                return x, y
+            return cx - math.sin(b) * dist, cy + math.cos(b) * dist
+
+        for m in self.item_mem:
+            m["x"], m["y"] = moved(m["x"], m["y"])
+        self.hazard_mem = [(*moved(x, y), t) for x, y, t in self.hazard_mem]
+        if self.load_reclosed:
+            return self._start_load_check("reclosed_load_check")
+        return self._start_deliver("brush_done", direct=True)
 
     def _off_axis_deg(self, yaw: float) -> float:
         """航向相对“正对己方安全区”的偏角，左正右负。"""
@@ -1641,61 +2326,131 @@ class Stage2Controller:
             if abs(seen - self.rim_left_m) <= 0.15:    # 只框到远端紫边的框会差得很多，不采信
                 self.rim_left_m = seen
 
-    def _find_stranded(self) -> dict | None:
-        """卸货后仍停在坡前或围栏上的物块；位置合适且附近没有蓝块时返回它，用于就地补推。"""
+    def _left_outside(self) -> list[tuple[dict, float, float]]:
+        """卸货后仍没进去的本趟货物：（物块, 离安全区左边界, 越过前沿的深度）。已经在区内的一律不碰。"""
         zones = [d for d in self.dets if int(d["cid"]) == self.home_cid and int(d["y2"]) < 700]
-        if not zones or self.repush_count >= REPUSH_LIMIT:
-            return None
+        if not zones:
+            return []
         zone = max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))
-        if self._zone_side_unknown(zone):
-            return None
-        line = zone_front_line(zone, self._off_axis_deg(self.yaw))
-        hazards = [
-            ground_point(_cx(d), float(d["y2"])) for d in self.dets
-            if int(d["cid"]) == CID_HAZARD and float(d.get("score") or 1.0) >= 0.25
-        ]
-        best = None
+        line = None if self._zone_side_unknown(zone) else zone_front_line(zone, self._off_axis_deg(self.yaw))
+        corner = self._home_corner()
+        out = []
         for d in self.dets:
             if int(d["cid"]) not in self.carrying_cids:
                 continue
-            pt = ground_point(_cx(d), float(d["y2"]))
-            along, depth = line.from_left(pt), line.depth(pt)
-            if along is None or not -0.12 <= depth <= 0.12:
-                continue
+            pt = _ground(d)
+            if line is not None and (along := line.from_left(pt)) is not None:
+                out.append((d, along, line.depth(pt)))
+            elif corner is not None:
+                out.append((d, self._home_lateral(pt) - corner[1], self._along_home(*self._to_world(pt)) - corner[0]))
+        return [o for o in out if LEFT_NEAR_M <= o[2] <= LEFT_IN_M]
+
+    def _find_stranded(self) -> dict | None:
+        """左右位置正确、只是停在坡前或围栏上的物块；附近没有蓝块时抬框用推板就地补推。"""
+        zones = [d for d in self.dets if int(d["cid"]) == self.home_cid and int(d["y2"]) < 700]
+        if not zones or self.repush_count >= REPUSH_LIMIT:
+            return None
+        best = None
+        for d, along, _ in self._left_outside():
             low = 0.5 * ZONE_WIDTH_M if int(d["cid"]) == CID_CASUALTY else 0.0
             if not low + 0.05 <= along <= low + 0.5 * ZONE_WIDTH_M - 0.05:
                 continue
+            pt = _ground(d)
+            if abs(math.degrees(math.atan2(pt[1], pt[0]))) > REPUSH_MAX_ANGLE_DEG or self._hazard_beside_lane(pt):
+                continue
+            # 首绿和伤员一次只能运一个：路线上有别的物块就不补推
             slope = pt[1] / pt[0]
-            if abs(math.degrees(math.atan(slope))) > REPUSH_MAX_ANGLE_DEG:
-                continue
-            if any(
-                h[0] <= pt[0] + REPUSH_HAZARD_M and abs(h[1] - slope * h[0]) <= REPUSH_HAZARD_M + 0.03
-                for h in hazards
-            ):
-                continue
-            # 伤员一次只能运一个：路线上有别的物块就不补推
-            others = [o for o in self.dets if o is not d and int(o["cid"]) in ITEM_CIDS]
-            if int(d["cid"]) == CID_CASUALTY and any(
+            single = int(d["cid"]) == CID_CASUALTY or self.delivered_ordinary < 1
+            if single and any(
                 abs(p[1] - slope * p[0]) <= 0.18 and p[0] <= pt[0] + 0.10
-                for p in (ground_point(_cx(o), float(o["y2"])) for o in others)
+                for p in (_ground(o) for o in self.dets if o is not d and int(o["cid"]) in ITEM_CIDS)
             ):
                 continue
             if best is None or abs(_cx(d) - 640.0) < abs(_cx(best) - 640.0):
                 best = d
         if best is None:
             return None
-        return {"item": best, "zone": zone}
+        return {"item": best, "zone": max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))}
+
+    def _hazard_beside_lane(self, pt: tuple[float, float]) -> bool:
+        slope = pt[1] / pt[0]
+        return any(
+            h[0] <= pt[0] + REPUSH_HAZARD_M and abs(h[1] - slope * h[0]) <= REPUSH_HAZARD_M + 0.03
+            for h in (
+                _ground(d) for d in self.dets
+                if int(d["cid"]) == CID_HAZARD and float(d.get("score") or 1.0) >= 0.25
+            )
+        )
+
+    def _find_misplaced(self) -> dict | None:
+        """停在错误一侧、还没进区的物块：可以框住拖出来，重新送到正确的舱。"""
+        if self.drag_count >= DRAG_LIMIT:
+            return None
+        best = None
+        for d, along, _ in self._left_outside():
+            low = 0.5 * ZONE_WIDTH_M if int(d["cid"]) == CID_CASUALTY else 0.0
+            pt = _ground(d)
+            if (
+                low + 0.05 <= along <= low + 0.5 * ZONE_WIDTH_M - 0.05    # 位置本来就对，交给补推
+                or not PUSHER_M + 0.05 < pt[0] <= DRAG_REACH_M
+                or abs(math.degrees(math.atan2(pt[1], pt[0]))) > DRAG_MAX_ANGLE_DEG
+                or self._hazard_beside_lane(pt)
+                or any(o is not d and int(o["cid"]) in ITEM_CIDS and _gap(d, o) <= TOUCH_M for o in self.dets)
+            ):
+                continue
+            if best is None or pt[0] < _ground(best)[0]:
+                best = d
+        return best
 
     def _verify_failed(self) -> ControlCommand:
         found = self._find_stranded()
-        if found is None:
-            return self._start_uturn("verify_done")
-        self.repush_count += 1
-        self.repushing = True
-        angle = math.degrees(math.atan((_cx(found["item"]) - 640.0) / FOCAL_PX))
-        self.commit_yaw = wrap_yaw_deg(self.yaw - angle + LEFT_BIAS_DEG)
-        self.deliver_hazard_hits = 0
-        return self._start_ramp_push(found["zone"], "repush_stranded", REPUSH_MAX_S)
+        if found is not None:
+            self.repush_count += 1
+            self.repushing = True
+            angle = math.degrees(math.atan((_cx(found["item"]) - 640.0) / FOCAL_PX))
+            self.commit_yaw = wrap_yaw_deg(self.yaw - angle + LEFT_BIAS_DEG)
+            self.deliver_hazard_hits = 0
+            return self._start_ramp_push(found["zone"], "repush_stranded", REPUSH_MAX_S)
+        stray = None if self.revisiting else self._find_misplaced()
+        if stray is not None:
+            self.drag_count += 1
+            pt = _ground(stray)
+            self.heading = wrap_yaw_deg(self.yaw - math.degrees(math.atan2(pt[1], pt[0])))
+            self.route_m = math.hypot(*pt) - PUSHER_M - 0.02
+            return self._enter("DELIVER", "DRAG_AIM", "drop_misplaced", 1.2, yaw=self.heading, turn=True)
+        return self._start_uturn("verify_done")
+
+    def _drop_settled(self, reason: str) -> ControlCommand:
+        """至少一块已确认入舱：先记下成绩，同趟还有没进去的就接着补推，都进去了才掉头。"""
+        if self._find_stranded() is None and self._find_misplaced() is None:
+            return self._start_uturn(reason)
+        self._credit_delivery()
+        return self._verify_failed()
+
+    def _step_drag(self) -> ControlCommand:
+        """抬框套住物块 -> 半落框勾住（高于紫边）-> 倒车拖离安全区 -> 落框低头检查后重新送。"""
+        if self.phase == "DRAG_AIM":
+            if not self.expired and abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
+                return self._cmd(yaw=self.heading, turn=True)
+            self.route_from_m = self.odo_signed
+            return self._enter("DELIVER", "DRAG_IN", "drag_in", 1.2, pwm=NEAR_ZONE_PWM, yaw=self.heading)
+        if self.phase == "DRAG_IN":
+            gone = self.odo_signed - self.route_from_m + ODOM_COAST_S * self.v_est
+            if not self.expired and gone < self.route_m:
+                return self._cmd(pwm=NEAR_ZONE_PWM, yaw=self.heading)
+            return self._enter("DELIVER", "DRAG_HOOK", "drag_hook", 0.35)
+        if self.phase == "DRAG_HOOK":
+            if not self.expired:
+                return self._cmd()
+            self.route_from_m = self.odo_signed
+            return self._enter("DELIVER", "DRAG_BACK", "drag_back", 1.6, pwm=RETREAT_PWM, yaw=self.heading)
+        gap = self._home_gap_m()
+        far = gap is not None and gap >= ROUTE_TURN_M and self.route_from_m - self.odo_signed >= 0.25
+        if not self.expired and not far and not self._near_zone_stop(-1):
+            return self._cmd(pwm=RETREAT_PWM, yaw=self.heading)
+        self.deliver_retries = self.deliver_detours = self.route_legs = self.brush_count = 0
+        self.carry_t = self.now
+        return self._start_load_check("drag_load_check")
 
     def _start_retreat(self, reason: str) -> ControlCommand:
         self.last_frame_t = -1.0
@@ -1754,39 +2509,91 @@ class Stage2Controller:
 
     def _finish_delivery_cycle(self, reason: str) -> ControlCommand:
         cid = self.carrying_cid
+        if self.drop_verified:
+            self._credit_delivery()
         self.carrying_cid = None
         self.carrying_cids = ()
         self.revisiting = False
-        if not self.drop_verified or cid is None:
-            if cid == CID_ORDINARY and self.delivered_ordinary < 1:
-                self.green_unverified, self.green_unverified_t = True, self.now
-            return self._rescan("drop_unverified")
-        self.completed_cycles[cid] = self.completed_cycles.get(cid, 0) + 1
+        if self.credited:
+            return self._rescan(reason)
+        if cid == CID_ORDINARY and self.delivered_ordinary < 1:
+            self.green_unverified, self.green_unverified_t = True, self.now
+        return self._rescan("drop_unverified")
+
+    def _credit_delivery(self) -> None:
+        if self.credited or self.carrying_cid is None:
+            return
+        self.credited = True
+        self.completed_cycles[self.carrying_cid] = self.completed_cycles.get(self.carrying_cid, 0) + 1
         # 只有绿块本身被看到落在左舱才计数；同车黑块被确认不能代替绿块
         if CID_ORDINARY in self.verified_cids:
             self.delivered_ordinary += 1
-        return self._rescan(reason)
 
     def _step_deliver(self) -> ControlCommand:
+        if self.now - self.carry_t > DELIVER_MAX_S and self.phase in (
+            "TURN_HOME", "APPROACH_ZONE", "DETOUR_TURN", "DETOUR_SIDE", "LOAD_CHECK", "CLEAR"
+        ):
+            return self._start_recover("deliver_timeout")
         # --- Detour / Retry sub-phases ---
         if self.phase == "DETOUR_BACK":
-            if not self.expired:
+            gap = self._home_gap_m()    # 贴着安全区时多退一段再转，免得框把蓝块扫进去
+            more = gap is not None and gap < ROUTE_TURN_M + 0.05 and self.now < self.t0 + ROUTE_BACK_MAX_S
+            if more:
+                self.deadline = self.now + 0.10    # 安全计时器随之顺延
+            if (not self.expired or more) and not self._near_zone_stop(-1):
                 return self._cmd(pwm=RETREAT_PWM if self.now >= self.back_from_t else 0, yaw=self.heading)
-            self.heading = wrap_yaw_deg(self.yaw + 45.0 * self.detour_sign)
-            return self._enter("DELIVER", "DETOUR_TURN", "detour_turn", 1.0, yaw=self.heading, turn=True)
+            if self.load_reclosed:
+                return self._start_load_check("reclosed_load_check")
+            leg = self._plan_leg()
+            if leg is None:
+                # 已在舱位前方却被挡住：横移一小段换个角度进舱，不再往前凑
+                axis = compute_home_zone_yaw(self.mcu_zone, self.alliance)
+                leg = (wrap_yaw_deg(axis + 70.0 * self.detour_sign), 0.30)
+            return self._start_leg(leg, "detour_turn")
 
         if self.phase == "DETOUR_TURN":
             if self.expired:
                 return self._start_deliver("detour_resume")
             if abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
                 return self._cmd(yaw=self.heading, turn=True)
-            self.heading = wrap_yaw_deg(self.yaw + LEFT_BIAS_DEG)
-            return self._enter("DELIVER", "DETOUR_SIDE", "detour_drive", 0.65, pwm=DRIVE_PWM, yaw=self.heading)
+            self.heading = wrap_yaw_deg(self.heading + LEFT_BIAS_DEG)
+            self.route_from_m = self.odo_signed
+            return self._enter("DELIVER", "DETOUR_SIDE", "detour_drive", 1.60, pwm=DRIVE_PWM, yaw=self.heading)
 
         if self.phase == "DETOUR_SIDE":
-            if self.expired or self.opponent_ahead or _hazard_blocks_delivery(self.dets):
+            gone = self.odo_signed - self.route_from_m + ODOM_COAST_S * self.v_est
+            if (
+                self.expired or gone >= self.route_m or self.opponent_ahead
+                or self._blue_close_ahead() or self._near_zone_stop(1)
+            ):
                 return self._start_deliver("detour_done")
             return self._cmd(pwm=DRIVE_PWM, yaw=self.heading)
+
+        if self.phase.startswith("DRAG_"):
+            return self._step_drag()
+
+        if self.phase == "BRUSH_AIM":
+            if self.expired:
+                return self._start_deliver("brush_giveup")
+            if self.now < self.back_from_t:
+                return self._cmd()    # 等框落下，免得转向时把车上的物块甩出去
+            if abs(wrap_yaw_deg(self.heading - self.yaw)) > TURN_TOL_DEG:
+                return self._cmd(yaw=self.heading, turn=True)
+            self.route_from_m = self.odo_signed
+            return self._enter(
+                "DELIVER", "BRUSH_IN", "brush_in", 1.0, pwm=NEAR_ZONE_PWM, yaw=wrap_yaw_deg(self.heading + LEFT_BIAS_DEG)
+            )
+
+        if self.phase == "BRUSH_IN":
+            gone = self.odo_signed - self.route_from_m + ODOM_COAST_S * self.v_est
+            if not self.expired and gone < self.route_m:
+                return self._cmd(pwm=NEAR_ZONE_PWM, yaw=wrap_yaw_deg(self.heading + LEFT_BIAS_DEG))
+            return self._enter("DELIVER", "BRUSH", "brush_turn", 1.6, yaw=self.brush_end, turn=True)
+
+        if self.phase == "BRUSH":
+            if not self.expired and abs(wrap_yaw_deg(self.brush_end - self.yaw)) > TURN_TOL_DEG:
+                return self._cmd(yaw=self.brush_end, turn=True)
+            return self._finish_brush()
 
         if self.phase == "RETRY_BACK":
             if self.expired and abs(self.side_step_m) > 0.15 and not _hazard_blocks_delivery(self.dets):
@@ -1824,7 +2631,7 @@ class Stage2Controller:
         if self.phase == "CLEAR":
             if self.expired or (
                 self.clear_pwm > 0 and (self.opponent_ahead or _hazard_blocks_delivery(self.dets))
-            ):
+            ) or self._near_zone_stop(self.clear_pwm):
                 return self._start_deliver("clear_done")
             return self._cmd(pwm=self.clear_pwm, yaw=self.heading)
 
@@ -1891,7 +2698,10 @@ class Stage2Controller:
                     return self._handle_deliver_retry("zone_geometry_jump", detour=False)
                 return self._cmd()
 
-            if self.revisiting and zones and self._rim_distance(best) <= REVISIT_STOP_M:
+            # 复查时车上没有货，只看不推：斜着靠近时按车头方向算的距离偏大，所以到了上坡位置也要停
+            if self.revisiting and zones and (
+                self._rim_distance(best) <= REVISIT_STOP_M or int(best["y2"]) >= RAMP_COMMIT_Y2
+            ):
                 self.retreat_yaw = self.yaw
                 self._reset_drop_check()
                 self.last_frame_t = -1.0
@@ -1901,17 +2711,21 @@ class Stage2Controller:
             if (
                 zones and not self.revisiting and self.hazard_close_t > max(self.load_checked_t, self.t0 - 8.0)
                 and FRAME_TIP_M < self._rim_distance(best) <= 0.85
+                and self.odo_path - self.load_checked_m >= SIDE_CHECK_MOVE_M
+                and self.deliver_hazard_hits == 0    # 蓝块就在正前方时直接绕行，反复低头检查会原地死循环
             ):
                 return self._start_load_check("hazard_side_check")
 
-            # 框前顶着送另一个舱的物块：再往前会把它推进错舱（扣 10 分），先绕开；每趟只绕一次
+            # 前面或车旁还带着不能同趟的物块：绕开它；绕不开就放弃这一趟，绝不带着它上坡
             if (
-                zones and not self.revisiting and self.deliver_detours == 0
-                and FRAME_TIP_M < self._rim_distance(best) <= 0.85 and self._wrong_item_ahead(best)
+                zones and not self.revisiting and self._rim_distance(best) <= 0.85
+                and self._wrong_item_ahead(best) is not None
             ):
                 self.mixed_hits += 1
                 if self.mixed_hits >= 3:
                     return self._handle_deliver_retry("wrong_item_ahead", detour=True)
+                if int(best["y2"]) >= RAMP_COMMIT_Y2:
+                    return self._cmd()
             else:
                 self.mixed_hits = 0
 
@@ -1986,7 +2800,7 @@ class Stage2Controller:
             ):
                 if abs(cx_err) > max_commit_err and zone_y2 < 620:
                     return self._handle_deliver_retry("ramp_recheck", detour=False)
-                if self._zone_side_unknown(best) and self.deliver_retries < 2:
+                if self._zone_side_unknown(best) and self._bay_aim_x() is None and self.deliver_retries < 2:
                     # 分不清看到的是哪个舱，退回去看全再推，避免送错舱
                     return self._handle_deliver_retry("zone_half_unknown", detour=False)
                 off_axis = abs(self._off_axis_deg(self.yaw))
@@ -2014,6 +2828,13 @@ class Stage2Controller:
                 return self._handle_deliver_retry("hazard_on_ramp", detour=True)
 
             self._update_rim_distance()
+            # 走近了才露出来的物块（原先被别的物块挡住）：框还没压上紫边，来得及退
+            zones = [d for d in self.dets if int(d["cid"]) == self.home_cid]
+            if (
+                zones and not self.repushing and self.rim_left_m > FRAME_TIP_M - 0.06
+                and self._wrong_item_ahead(self._select_best_home_zone(zones)) is not None
+            ):
+                return self._handle_deliver_retry("wrong_item_on_ramp", detour=True)
             pushed = self.rim_left_m - ODOM_COAST_S * self.v_est <= self._push_stop_m()
             if self.expired or (pushed and self.now - self.t0 >= RAMP_MIN_STOP_S):
                 self.retreat_yaw = self.yaw
@@ -2049,7 +2870,7 @@ class Stage2Controller:
                 for d in self.dets
             ):
                 if self.drop_verified:
-                    return self._start_uturn("retreat_verified")
+                    return self._drop_settled("retreat_verified")
                 return self._enter("DELIVER", "VERIFY", "drop_check_near", VERIFY_HOLD_S)
             if not self.expired:
                 return self._cmd(pwm=RETREAT_PWM, yaw=self.retreat_yaw)
@@ -2071,7 +2892,7 @@ class Stage2Controller:
         if self.phase == "VERIFY":
             self._check_drop_verification()
             if self.drop_verified:
-                return self._start_uturn("verify_done")
+                return self._drop_settled("verify_done")
             if self.expired:
                 return self._verify_failed()
             return self._cmd()
@@ -2100,10 +2921,50 @@ class Stage2Controller:
             "RECOVER", "PROP_PUSH", reason, PROP_PUSH_S, pwm=0, yaw=self.heading, plow=PLOW_PROP_DEG
         )
 
+    def _rock_clear(self) -> bool:
+        """只在远离两个安全区时往前冲。
+
+        安全区附近转不动，多半是冲进去后骑在紫边上，要靠下压撑地再倒车退出来，不能往前冲。
+        """
+        if self.state == "DELIVER" and self.phase in ("RAMP_PUSH", "UNLOAD", "RETREAT", "VERIFY", "UTURN"):
+            return False
+        gap = self._home_gap_m()
+        if gap is None or not ROCK_ZONE_M < gap < ZONE_GAP_M - ROCK_ZONE_M:
+            return False
+        blue = any(
+            0.0 < (pt := _ground(d))[0] <= 0.60 and abs(pt[1]) <= HAZARD_SIDE_M
+            for d in self.dets if int(d["cid"]) == CID_HAZARD
+        )
+        return not blue and not self._ram_guarded(self.yaw, 640.0)
+
+    def _start_rock(self) -> ControlCommand:
+        """往前冲一下再退回来，让钻进车底的三棱锥从车尾滚出去；货物和原来的任务都保留。"""
+        self._last_rock_t = self.now
+        self._reset_turn_stall()
+        self.rock_count += 1
+        self.heading = self.yaw
+        return self._enter("RECOVER", "ROCK_FWD", "stuck_turn_rock", ROCK_FWD_S, pwm=ROCK_PWM, yaw=self.heading)
+
+    def _step_rock(self) -> ControlCommand:
+        if self.phase == "ROCK_FWD":
+            if not self.expired and not self._ram_guarded(self.yaw, 640.0):
+                return self._cmd(pwm=ROCK_PWM, yaw=self.heading)
+            return self._enter("RECOVER", "ROCK_BACK", "rock_back", ROCK_BACK_S, pwm=-ROCK_PWM, yaw=self.heading)
+        if not self.expired:
+            return self._cmd(pwm=-ROCK_PWM, yaw=self.heading)
+        if self.carrying_cid is not None:
+            return self._start_deliver("rock_done")
+        return self._rescan("rock_done")
+
     def _start_recover(self, reason: str, *, turn_away: bool | None = None) -> ControlCommand:
         self.heading = self.yaw
         self.carrying_cid = None
         self.carrying_cids = ()
+        self.back_from_m = self.odo_signed
+        if reason.startswith("deliver_"):
+            self.path_blocked_t = self.now + PATH_BLOCKED_S
+        if reason in ("blue_in_box", "blue_after_close", "illegal_load"):
+            self._note_tangle()
         if reason == "illegal_load":
             self.illegal_streak += 1
         if turn_away is None:
@@ -2114,6 +2975,8 @@ class Stage2Controller:
         )
 
     def _step_recover(self) -> ControlCommand:
+        if self.phase in ("ROCK_FWD", "ROCK_BACK"):
+            return self._step_rock()
         if self.phase == "PROP_PUSH":
             if not self.expired:
                 return self._cmd(pwm=0, yaw=self.heading, plow=PLOW_PROP_DEG)
@@ -2137,11 +3000,15 @@ class Stage2Controller:
                 "RECOVER", "BACK", "prop_cleared", RECOVER_BACK_S, pwm=RETREAT_PWM, yaw=self.heading
             )
         if self.phase == "BACK":
-            if not self.expired:
+            if not self.expired and self.back_from_m - self.odo_signed < RECOVER_BACK_M and not self._near_zone_stop(-1):
                 return self._cmd(pwm=RETREAT_PWM, yaw=self.heading)
+            if self.illegal_streak < ILLEGAL_BEFORE_MOVE:
+                ram = self._try_ram()    # 框里混进了别的物块：退开后直接用框尖撞散
+                if ram is not None:
+                    return ram
             if not self.recover_turn_away and not self.opponent_ahead:
-                goal = choose_target(self.dets, self.delivered_ordinary < 1, skip=self._is_avoided)
-                if goal is not None:
+                goal, clean = self._pick_target()
+                if clean:
                     return self._start_approach(goal)
             delta = 55.0 * self.recover_turn_sign
             self.recover_turn_sign = -self.recover_turn_sign
@@ -2172,6 +3039,7 @@ class Stage2Controller:
             "ram_count": self.ram_count,
             "ram_max": RAM_MAX,
             "prop_count": self.prop_count,
+            "rock_count": self.rock_count,
             "relocate_count": self.relocate_count,
             "opening_done": self.opening_done,
             "hold_reason": self.hold_reason,

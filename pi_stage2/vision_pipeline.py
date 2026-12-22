@@ -161,6 +161,18 @@ def point_in_polygon(cx: float, cy: float, poly: tuple[tuple[int, int], ...]) ->
     return inside
 
 
+def in_closed_box(det: Mapping[str, Any]) -> bool:
+    """合框后物块是否在框里，含贴着框尖那一侧的。
+
+    靠框尖的物块在画面上方，中心偏高，in_gray_pocket 会漏掉它，混装就查不出来；
+    灰框轮廓是贴地的，所以再看物块底边是否落在轮廓内。
+    """
+    if in_gray_pocket(det, closed=True):
+        return True
+    x, y2 = bbox_center(det)[0], float(det["y2"])
+    return int(det["cid"]) in ITEM_CIDS and y2 >= 240.0 and point_in_polygon(x, y2 - 10.0, GRAY_CLOSED)
+
+
 def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:
     """Check whether a low-cam (160 deg) YOLO detection lies inside the gray plow pocket.
 

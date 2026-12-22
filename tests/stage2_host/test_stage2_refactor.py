@@ -37,7 +37,6 @@ from pi_stage2.stage2_controller import (
     RAM_PWM,
     RETREAT_PWM,
     SOFT_RAM_PWM,
-    SOFT_RAM_S,
     Stage2Controller,
     TURN_TOL_DEG,
     choose_target,
@@ -276,7 +275,8 @@ def test_field_map_left_supply_right_casualty_for_red_and_blue():
 # ----------------------------------------------------------------------
 def test_competition_rules_and_green_first():
     assert legal_load([CID_ORDINARY], need_first_green=True) == CID_ORDINARY
-    assert legal_load([CID_ORDINARY, CID_ORDINARY], need_first_green=True) == CID_ORDINARY
+    # 正式规则：首次只能送 1 个普通物资，多于 1 个本轮直接结束
+    assert legal_load([CID_ORDINARY, CID_ORDINARY], need_first_green=True) is None
     assert legal_load([CID_CORE], need_first_green=True) is None
     assert legal_load([CID_CASUALTY], need_first_green=True) is None
     assert legal_load([CID_ORDINARY, CID_HAZARD], need_first_green=False) is None
