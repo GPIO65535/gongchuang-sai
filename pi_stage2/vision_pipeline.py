@@ -67,9 +67,24 @@ FOCAL_PX = 880.0
 
 # 安全区完整框的 宽/(y2-120)：2026-12-22 实车日志稳定在 3.1~3.3，只框到半个舱时为 1.0~2.0
 ZONE_FULL_RATIO = 3.2
-ZONE_PARTIAL_RATIO = 2.3       # 低于此值且没有被画面切掉，视为只看到半个舱
 ZONE_MERGE_MAX_RATIO = 3.9     # 合并后仍不超过此值，才可能是同一个安全区
-OBLIQUE_CHECK_DEG = 3.0        # 航向偏离正面超过此值时，入舱确认改用地面几何复核
+OBLIQUE_MAX_DEG = 30.0         # 斜得更厉害时，压在围栏上的物块与舱内物块分不开，不确认
+OBLIQUE_CHECK_DEG = 3.0        # 航向偏离正面超过此值时，入舱确认还要复核左右位置
+
+# 地面尺度（米）：由规则图的安全区外宽 660mm 与 ZONE_FULL_RATIO 换算，前方距离 = GROUND_K_M/(y2-120)
+ZONE_WIDTH_M = 0.66
+ZONE_DEPTH_M = 0.36
+SIDE_CLEAR_M = 0.068           # 物块中心离侧边外沿、离中隔板中线至少这么远，才不会压在上面
+DIVIDER_CLEAR_M = 0.045
+TILT_CHECK_DEG = 15.0          # 斜得超过此值时左右定位误差变大，余量再加 TILT_CLEAR_M
+TILT_CLEAR_M = 0.010
+RIM_WIDTH_M = 0.03             # 紫边围栏宽度；压在围栏上按规则扣 10 分，不算入舱
+GROUND_K_M = ZONE_WIDTH_M * FOCAL_PX / ZONE_FULL_RATIO
+RIM_HIDE_FRAC = 0.111          # 围栏高 20mm、相机高约 0.2m：围栏顶上和围栏后面的底边看起来都更远
+RIM_CLEAR_M = 0.005
+CONFIRM_MAX_M = 0.75           # 离前沿更远时，几个像素的误差就有 2cm 以上，分不清是否压在围栏或隔板上
+ZONE_SURE_FULL_M = 0.58        # 实车框折算的前沿长度：半舱 0.40~0.53m，完整 0.64~0.80m
+HALF_MIN_SPAN_M = 0.28         # 前沿比这更短的只是碎片，连半个舱（0.33m）都不到，不用来确认入舱
 BLACK_MAX_WIDTH_RATIO = 3.0    # 黑块宽度与单块宽度之比：实车真黑块 <=1.4，场外背景误检 >=5.7
 
 # 大堆判据：把连通区域按颜色拆开，用面积折算“相当于几块”，与 YOLO 框数无关。
@@ -314,41 +329,67 @@ def compute_safe_zone_aim_x(
     return (x1 + 0.73 * w) if int(carrying_cid) == CID_CASUALTY else (x1 + 0.27 * w)
 
 
-def zone_full_width(zone: Mapping[str, Any]) -> float:
-    """按前沿所在的深度估算完整安全区应有的像素宽度。"""
-    return ZONE_FULL_RATIO * max(1.0, float(zone["y2"]) - GROUND_HORIZON_Y)
+def zone_is_partial(
+    zone: Mapping[str, Any], *, frame_w: int = 1280, off_axis_deg: float = 0.0
+) -> bool:
+    """框明显窄于完整安全区、又没有被画面左右边缘切掉，说明只框到了一部分。
 
-
-def zone_is_partial(zone: Mapping[str, Any], *, frame_w: int = 1280) -> bool:
-    """框明显窄于完整安全区、又没有被画面左右边缘切掉，说明只框到了一部分。"""
+    斜着看时完整安全区本来就显得窄，所以按 off_axis_deg 换算后再比较。
+    """
     x1, x2, y2 = float(zone["x1"]), float(zone["x2"]), float(zone["y2"])
     if x1 <= 4.0 or x2 >= float(frame_w - 4) or y2 >= 700.0:
         return False
-    return (x2 - x1) < ZONE_PARTIAL_RATIO * (y2 - GROUND_HORIZON_Y)
+    return zone_front_line(zone, off_axis_deg, frame_w=frame_w).span < ZONE_SURE_FULL_M
 
 
-def resolve_partial_zone(zone: Mapping[str, Any], center_x: float | None) -> dict | None:
-    """已知安全区中心大致在 center_x 时，判断半个框是左舱还是右舱，并补全成完整安全区。
+def half_zone_sides(
+    zone: Mapping[str, Any], off_axis_deg: float, *, frame_w: int = 1280
+) -> dict[str, tuple[float, float]]:
+    """不完整的框可能是哪一部分：返回 {"left"/"right"/"full": 该解释下安全区左外角的地面坐标}。
 
-    返回的框带有 half（"left"/"right"）和 visible_x（真正看到的范围）；两种解释差不多可信时返回 None。
+    框的一侧可能是外角，也可能是中隔板（另一半被挡住或没识别出来）。只看单帧分不清时返回多个解释；
+    框足够长、只能是完整安全区时只返回 "full"。
     """
-    if center_x is None:
-        return None
-    x1, x2, full_w = float(zone["x1"]), float(zone["x2"]), zone_full_width(zone)
-    left_err = abs(x1 + 0.5 * full_w - float(center_x))    # 假设看到的是左舱
-    right_err = abs(x2 - 0.5 * full_w - float(center_x))   # 假设看到的是右舱
-    if min(left_err, right_err) > 0.30 * full_w or abs(left_err - right_err) < 0.10 * full_w:
-        return None
-    out = dict(zone)
-    out["visible_x"] = (x1, x2)
-    if left_err < right_err:
-        out["half"], out["x2"] = "left", int(round(x1 + full_w))
-    else:
-        out["half"], out["x1"] = "right", int(round(x2 - full_w))
+    line = zone_front_line(zone, off_axis_deg, frame_w=frame_w)
+    along = (-line.sin_t, line.cos_t)
+    cut_left, cut_right = float(zone["x1"]) <= 4.0, float(zone["x2"]) >= float(frame_w - 4)
+
+    def shift(end: tuple[float, float], dist: float) -> tuple[float, float]:
+        return end[0] - dist * along[0], end[1] - dist * along[1]
+
+    half_w = 0.5 * ZONE_WIDTH_M
+    if cut_left and cut_right:
+        return {}
+    if line.span >= ZONE_SURE_FULL_M:
+        return {"full": line.left if not cut_left else shift(line.right, ZONE_WIDTH_M)}
+    if cut_right:
+        return {"full": line.left, "right": shift(line.left, half_w)}
+    if cut_left:
+        return {"full": shift(line.right, ZONE_WIDTH_M), "left": shift(line.right, half_w)}
+    return {"left": line.left, "right": shift(line.right, ZONE_WIDTH_M)}
+
+
+def complete_half_zone(
+    zone: Mapping[str, Any], side: str, off_axis_deg: float, *, frame_w: int = 1280
+) -> dict:
+    """把半舱补全成完整安全区；half 标明看到的是哪一半，visible_x 为真正看到的范围。"""
+    line = zone_front_line(zone, off_axis_deg, frame_w=frame_w)
+    end, sign = (line.left, 1.0) if side == "left" else (line.right, -1.0)
+
+    def column(dist: float) -> int:
+        fwd = max(0.08, end[0] - sign * dist * line.sin_t)
+        lat = end[1] + sign * dist * line.cos_t
+        return int(round(max(-6000.0, min(7280.0, 0.5 * frame_w + FOCAL_PX * lat / fwd))))
+
+    out = dict(zone, half=side, visible_x=(float(zone["x1"]), float(zone["x2"])))
+    out["x2" if side == "left" else "x1"] = column(ZONE_WIDTH_M)
+    # 中隔板就是看得见的那一半的内侧边
     out["div_xy"] = (
-        int(round(0.5 * (out["x1"] + out["x2"]))),
+        int(zone["x2"] if side == "left" else zone["x1"]),
         int(round(0.5 * (float(zone["y1"]) + float(zone["y2"])))),
     )
+    if not _is_valid_div_x(float(out["x1"]), float(out["x2"]), float(out["div_xy"][0])):
+        out["div_xy"] = None
     return out
 
 
@@ -425,36 +466,80 @@ def _estimate_divider_in_box(
     return estimate_zone_divider(sub_hsv, ix1, iy1, x1, x2, y1, y2)
 
 
-def reached_zone_rim(
-    dets: list[dict], home_cid: int, entry_zone: Mapping[str, Any]
-) -> bool:
-    """Return True when the home safe zone has expanded right to the chassis front rim."""
-    if int(entry_zone["y2"]) >= 550:
-        return False
-    entry_w = int(entry_zone["x2"]) - int(entry_zone["x1"])
-    for z in dets:
-        if int(z["cid"]) != int(home_cid):
-            continue
-        zw = int(z["x2"]) - int(z["x1"])
-        zh = int(z["y2"]) - int(z["y1"])
-        if int(z["y2"]) >= 650 and int(z["x1"]) < 640 < int(z["x2"]) and zw >= entry_w and zh >= 100:
-            return True
-    return False
+def ground_point(x: float, y2: float, *, frame_w: int = 1280) -> tuple[float, float]:
+    """图像接地点换算成相对相机的地面坐标（前方距离，右侧偏移），单位米。"""
+    fwd = GROUND_K_M / max(1.0, float(y2) - GROUND_HORIZON_Y)
+    return fwd, fwd * (float(x) - 0.5 * frame_w) / FOCAL_PX
+
+
+@dataclass(frozen=True)
+class ZoneFrontLine:
+    """安全区前沿（紫边外沿）在地面上的直线；left/right 为看得见的左右端点。"""
+
+    near: tuple[float, float]
+    left: tuple[float, float]
+    right: tuple[float, float]
+    left_true: bool      # 端点确实是安全区的外角，而不是被画面或遮挡截断的位置
+    right_true: bool
+    sin_t: float
+    cos_t: float
+    span: float          # 左右端点之间沿前沿的长度
+
+    def depth(self, pt: tuple[float, float]) -> float:
+        """越过前沿的深度，负值表示还在紫边外。"""
+        return (pt[0] - self.near[0]) * self.cos_t + (pt[1] - self.near[1]) * self.sin_t
+
+    def from_left(self, pt: tuple[float, float]) -> float | None:
+        """沿前沿到安全区左外角的距离；两端都看不到、或两端间距明显不足一个安全区时返回 None。"""
+        if self.left_true and self.right_true and self.span < ZONE_WIDTH_M - 0.08:
+            return None
+        for end, true, base in ((self.left, self.left_true, 0.0), (self.right, self.right_true, ZONE_WIDTH_M)):
+            if true:
+                return base - (pt[0] - end[0]) * self.sin_t + (pt[1] - end[1]) * self.cos_t
+        return None
+
+
+def zone_front_line(zone: Mapping[str, Any], off_axis_deg: float, *, frame_w: int = 1280) -> ZoneFrontLine:
+    """由安全区框和航向偏角（左正右负）还原前沿。
+
+    框的下沿只对应看得见的部分里离车最近的那个角。半舱补全出来的一侧、以及画面外的部分都没有
+    真正看到，不能当作近端，否则会把前沿算得太远，漏掉已经入舱的物块。
+    """
+    theta = math.radians(max(-60.0, min(60.0, float(off_axis_deg))))
+    sin_t, cos_t = math.sin(theta), math.cos(theta)
+    half = zone.get("half")
+    vx1, vx2 = zone["visible_x"] if half is not None else (zone["x1"], zone["x2"])
+    vx1, vx2 = max(0.0, float(vx1)), min(float(frame_w - 1), float(vx2))
+    tan1, tan2 = (vx1 - 0.5 * frame_w) / FOCAL_PX, (vx2 - 0.5 * frame_w) / FOCAL_PX
+    near_tan = tan1 if sin_t < 0.0 else tan2
+    near_seen = vx1 > 4.0 if sin_t < 0.0 else vx2 < float(frame_w - 4)
+    near = ground_point(vx1 if sin_t < 0.0 else vx2, float(zone["y2"]), frame_w=frame_w)
+    # 斜得厉害时，近端一侧的竖边其实是后角；安全区深度已知，由后角推回前角
+    side = -1.0 if sin_t < 0.0 else 1.0
+    from_back = near_seen and side * near_tan < side * sin_t / cos_t
+    if from_back:
+        near = near[0], near_tan * (near[0] + ZONE_DEPTH_M * cos_t) - ZONE_DEPTH_M * sin_t
+
+    def at(tan_x: float) -> tuple[float, float]:
+        run = (tan_x * near[0] - near[1]) / max(0.05, cos_t + tan_x * sin_t)
+        return near[0] - run * sin_t, near[1] + run * cos_t
+
+    left = near if from_back and sin_t < 0.0 else at(tan1)
+    right = near if from_back and sin_t > 0.0 else at(tan2)
+    return ZoneFrontLine(
+        near, left, right,
+        left_true=vx1 > 4.0 and half != "right",
+        right_true=vx2 < float(frame_w - 4) and half != "left",
+        sin_t=sin_t, cos_t=cos_t, span=math.hypot(right[0] - left[0], right[1] - left[1]),
+    )
 
 
 def zone_rim_y_at(zone: Mapping[str, Any], x: float, off_axis_deg: float, *, frame_w: int = 1280) -> float:
-    """安全区前沿在图像第 x 列的纵坐标；off_axis_deg 为航向相对正面的偏角，左正右负。
-
-    斜着看时，框的下沿只对应离车最近的那个角，其他列的前沿更高。直接用框下沿比较，
-    会把停在紫边外的物块误判成已入舱。
-    """
-    theta = math.radians(max(-60.0, min(60.0, float(off_axis_deg))))
-
-    def nearness(px: float) -> float:
-        return max(0.05, math.cos(theta) + math.sin(theta) * (px - 0.5 * frame_w) / FOCAL_PX)
-
-    nearest = max(nearness(float(zone["x1"])), nearness(float(zone["x2"])))
-    return GROUND_HORIZON_Y + (float(zone["y2"]) - GROUND_HORIZON_Y) * nearness(x) / nearest
+    """安全区前沿在图像第 x 列的纵坐标；斜着看时远端的前沿比框下沿更高。"""
+    line = zone_front_line(zone, off_axis_deg, frame_w=frame_w)
+    tan_x = (float(x) - 0.5 * frame_w) / FOCAL_PX
+    run = (tan_x * line.near[0] - line.near[1]) / max(0.05, line.cos_t + tan_x * line.sin_t)
+    return GROUND_HORIZON_Y + GROUND_K_M / max(0.05, line.near[0] - run * line.sin_t)
 
 
 def item_in_target_bay(
@@ -479,8 +564,17 @@ def item_in_target_bay(
     z = max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))
     if int(z["y2"]) >= 715:
         return False
-    if zone_is_partial(z, frame_w=frame_w) and z.get("half") is None:
-        return False    # 只看到半个舱又分不清左右，不能确认
+    if z.get("half_sure") is False or (
+        z.get("half") is not None
+        and zone_front_line(z, off_axis_deg, frame_w=frame_w).span < HALF_MIN_SPAN_M
+    ):
+        return False
+    if (
+        z.get("half") is None
+        and not z.get("full_sure")
+        and zone_front_line(z, off_axis_deg, frame_w=frame_w).span < ZONE_SURE_FULL_M
+    ):
+        return False    # 只看到一部分又分不清是哪一部分，不能确认
 
     x1, y1, x2, y2 = float(z["x1"]), float(z["y1"]), float(z["x2"]), float(z["y2"])
     w, h = x2 - x1, y2 - y1
@@ -508,64 +602,56 @@ def item_in_target_bay(
         if bay_right - bay_left < 0.25 * w:
             return False
 
-    margin_x = 0.05 * w
-    # Reject if any hazard ended up inside the target bay
+    def lateral_ok(d: Mapping[str, Any], margin_x: float) -> bool:
+        return bay_left + margin_x < float(d["x1"]) and float(d["x2"]) < bay_right - margin_x
+
+    # 目标舱里有蓝块时一律不确认
     for d in dets:
         if int(d["cid"]) == CID_HAZARD and float(d.get("score") or 0.0) >= 0.40:
-            hx, hy = bbox_center(d)
+            hx, _ = bbox_center(d)
             if bay_left <= hx <= bay_right and y1 <= float(d["y2"]) <= y2:
                 return False
 
-    want_cid = int(carrying_cid)
+    oblique = abs(off_axis_deg) >= OBLIQUE_CHECK_DEG
     for d in dets:
-        if int(d["cid"]) != want_cid:
+        if int(d["cid"]) != int(carrying_cid) or float(d.get("score") or 0.0) < 0.38:
             continue
-        if float(d.get("score") or 0.0) < 0.38:
+        # 斜看时舱是斜的，外接矩形的左右边界不可靠，改用地面坐标判断左右
+        if not oblique and not lateral_ok(d, 0.05 * w):
             continue
-        dh = float(d["y2"]) - float(d["y1"])
-        rim_y = zone_rim_y_at(z, bbox_center(d)[0], off_axis_deg, frame_w=frame_w)
-        if (
-            bay_left + margin_x < float(d["x1"])
-            and float(d["x2"]) < bay_right - margin_x
-            and (y1 + 0.08 * h) < float(d["y2"]) < (rim_y - max(0.08 * h, 0.45 * dh))
-            and _inside_bay_when_oblique(z, d, want_cid, off_axis_deg, frame_w=frame_w)
+        if y1 + 0.08 * h < float(d["y2"]) and _inside_bay_on_ground(
+            z, d, carrying_cid, off_axis_deg, frame_w=frame_w
         ):
             return True
     return False
 
 
-def _inside_bay_when_oblique(
+def _inside_bay_on_ground(
     zone: Mapping[str, Any], item: Mapping[str, Any], cid: int, off_axis_deg: float, *, frame_w: int = 1280
 ) -> bool:
-    """斜看安全区时，在地面坐标里复核物块是否真的在目标舱内（只收紧，不放宽）。
+    """在地面坐标里复核物块是否真的越过围栏、落在目标舱内（只收紧，不放宽）。
 
-    斜看时安全区是斜的，外接矩形会包进紧挨侧边的空地。这里由下沿（近端前角）和远端侧边（远端前角）
-    还原前沿线，再量物块沿前沿的位置和越过前沿的深度。长度单位取 1/(y-地平线)，单块宽为 0.27/FOCAL_PX。
+    围栏顶上的物块和紧贴围栏内侧的物块，底边看起来都比实际更远，因此必须超过两者的上限才算入舱。
     """
-    if abs(off_axis_deg) < OBLIQUE_CHECK_DEG:
-        return True
-    theta = math.radians(min(60.0, abs(float(off_axis_deg))))
-    # 朝左偏时右侧离车近、左侧为远端；朝右偏时相反
-    far_x = float(zone["x1"]) if off_axis_deg > 0 else float(zone["x2"])
-    if zone.get("half") is None and (far_x <= 4.0 or far_x >= float(frame_w - 4)):
-        return False    # 远端侧边被画面切掉，无法还原
-    side = -1.0 if off_axis_deg > 0 else 1.0   # 从近端指向远端的横向（右为正）
-    width, cube = ZONE_FULL_RATIO / FOCAL_PX, 0.27 / FOCAL_PX
-
-    far_fwd = 1.0 / max(1.0, float(zone["y2"]) - GROUND_HORIZON_Y) + width * math.sin(theta)
-    far_lat = far_fwd * (far_x - 0.5 * frame_w) / FOCAL_PX
-    fwd = 1.0 / max(1.0, float(item["y2"]) - GROUND_HORIZON_Y)
-    lat = fwd * (bbox_center(item)[0] - 0.5 * frame_w) / FOCAL_PX
-    d_fwd, d_lat = far_fwd - fwd, side * (far_lat - lat)
-    from_far = d_fwd * math.sin(theta) + d_lat * math.cos(theta)    # 沿前沿到远端侧边的距离
-    depth = d_lat * math.sin(theta) - d_fwd * math.cos(theta)       # 越过前沿的深度
-    if depth < 0.3 * cube:
+    if abs(off_axis_deg) > OBLIQUE_MAX_DEG:
         return False
-    margin = 0.06 * width
-    target_is_far = (int(cid) != CID_CASUALTY) == (off_axis_deg > 0)
-    if target_is_far:
-        return margin < from_far < 0.5 * width - margin
-    return 0.5 * width + margin < from_far < width - margin
+    line = zone_front_line(zone, off_axis_deg, frame_w=frame_w)
+    if line.near[0] > CONFIRM_MAX_M:
+        return False
+    pt = ground_point(bbox_center(item)[0], float(item["y2"]), frame_w=frame_w)
+    depth = line.depth(pt)
+    if depth < RIM_WIDTH_M + RIM_CLEAR_M + RIM_HIDE_FRAC * max(0.0, pt[0] - depth + RIM_WIDTH_M):
+        return False
+    if depth > ZONE_DEPTH_M:
+        return False
+    along = line.from_left(pt)
+    if along is None:
+        return abs(off_axis_deg) < OBLIQUE_CHECK_DEG    # 正对时画面左右边界已足够判断
+    # 整块都要离开侧边围栏和中隔板
+    if int(cid) == CID_CASUALTY:
+        along = ZONE_WIDTH_M - along
+    extra = TILT_CLEAR_M if abs(off_axis_deg) > TILT_CHECK_DEG else 0.0
+    return SIDE_CLEAR_M + extra < along < 0.5 * ZONE_WIDTH_M - DIVIDER_CLEAR_M - extra
 
 
 def obstacle_intersects_corridor(

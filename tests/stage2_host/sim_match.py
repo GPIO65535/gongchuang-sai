@@ -1,7 +1,7 @@
 """简化闭环仿真：检验 Stage-2 整场流程与规则，不能代替实车标定。
 
-坐标单位为米，北为 +y；航向 0 度朝北、左转为正。相机用针孔地面模型，与视觉代码中
-“单块宽度 = 0.27 * (y2 - 120)”的透视关系一致。速度和场地尺寸为假设值。
+坐标单位为米，北为 +y；航向 0 度朝北、左转为正。相机用针孔地面模型，尺度与视觉代码一致。
+场地尺寸取自规则图；车头位置、起步快慢和落点深浅按 2026-12-22 20:07 的录像与日志校准。
 """
 
 from __future__ import annotations
@@ -17,9 +17,12 @@ from pi_stage2 import vision_pipeline
 from pi_stage2.vision_pipeline import CID_BLUE_ZONE, CID_CASUALTY, CID_RED_ZONE
 
 F_PX = 880.0   # 与控制器标定的 0.065 度/像素一致
-CUBE = 0.05
-GROUND_K = F_PX * CUBE / 0.27
-ZONE_HALF_W, ZONE_FRONT, ZONE_BACK, WALL = 0.32, 1.12, 1.45, 1.42
+GROUND_K = vision_pipeline.GROUND_K_M
+CUBE = 0.27 * GROUND_K / F_PX       # 与视觉代码“单块宽度 = 0.27 * (y2 - 120)”一致
+ZONE_HALF_W, ZONE_FRONT, ZONE_BACK, WALL = 0.33, 1.14, 1.50, 1.46   # 围栏外沿
+RIM, HALF_CUBE = 0.03, 0.5 * CUBE
+PUSHER, HELD, TIP = 0.20, 0.20 + HALF_CUBE, 0.42    # 车头推物面、框内物块、灰框前端离相机的距离
+CENTER = 0.13                                       # 转动中心在相机后方
 
 
 @dataclass
@@ -32,12 +35,14 @@ class Block:
 
 class MatchSim:
     def __init__(
-        self, seed: int, alliance: str, *, full_speed_mps: float = 1.8, split_zone: bool = False
+        self, seed: int, alliance: str, *, full_speed_mps: float = 1.6, split_zone: bool = False,
+        cids: tuple[int, ...] = (0, 1, 0, 2, 0),
     ) -> None:
         # split_zone：按 2026-12-22 实车日志的现象，首次卸货后安全区框时常被拆开或只剩一半
         self.split_zone, self.split_rng = split_zone, random.Random(seed + 1000)
         self.split_kind, self.split_until = "full", 0.0
         self.wheel, self.wheel_t, self.drive_since = (0, 0), 0.0, None
+        self.box_rng = random.Random(seed + 3000)
         self.lag_rng, self.start_lag = random.Random(seed + 2000), 0.12
         self.speed_per_pwm = full_speed_mps / 16800.0   # 真实车速未测，按假设值扫描
         self.rng = random.Random(seed)
@@ -50,11 +55,12 @@ class MatchSim:
         self.gate_closed = False
         self.t = 0.0
         self.blocks = [
-            Block(c, 0.42 * i - 0.9 + self.rng.uniform(-0.05, 0.05), self.rng.uniform(-0.25, 0.35) * self.sign)
-            for i, c in enumerate((0, 1, 0, 2, 0))
+            Block(c, 2.0 * (i + 0.5) / len(cids) - 1.1 + self.rng.uniform(-0.05, 0.05), self.rng.uniform(-0.25, 0.35) * self.sign)
+            for i, c in enumerate(cids)
         ]
         self.delivered: list[tuple[int, bool]] = []
         self.states: set[str] = set()
+        self.hazard_in_zone_t: float | None = None    # 蓝块进区（含围栏）即本轮结束
 
     def _rel(self, x: float, y: float) -> tuple[float, float]:
         """返回相对车体的（前方距离，右侧偏移）。"""
@@ -63,11 +69,44 @@ class MatchSim:
         return -math.sin(a) * dx + math.cos(a) * dy, math.cos(a) * dx + math.sin(a) * dy
 
     def _box(self, cid, cx, w, y1, y2):
+        y2 += self.box_rng.gauss(0.0, 1.5)     # 检测框逐帧抖动
         x1, x2 = max(0, int(cx - w / 2)), min(1279, int(cx + w / 2))
         y1, y2 = max(0, int(y1)), min(719, int(y2))
         if x2 - x1 < 12 or y2 - y1 < 8:
             return None
         return dict(cid=cid, x1=x1, y1=y1, x2=x2, y2=y2, score=0.9, source="yolo", div_xy=None)
+
+    def _rim_ahead(self, b: Block, fwd: float, lat: float) -> float | None:
+        """物块已上围栏或在围栏后面时，返回视线方向上围栏外沿的距离。"""
+        depth = abs(b.y) + HALF_CUBE - ZONE_FRONT
+        if depth <= 0.005 or abs(b.x) > ZONE_HALF_W or abs(self.y) > abs(b.y):
+            return None
+        a = max(0.4, abs(math.cos(math.radians(self.yaw))))
+        return max(0.15, fwd - (abs(b.y) - ZONE_FRONT) / a)
+
+    def _visible(self, p, q, s: float) -> list[tuple[float, float]]:
+        """地面线段 pq 落在画面内部分的两个端点（像素）；检测框只包住看得见的部分。"""
+        (f0, r0), (f1, r1) = self._rel(p[0], p[1] * s), self._rel(q[0], q[1] * s)
+        lo, hi = 0.0, 1.0
+        for a, b in (   # 约束 a + b*t >= 0：在相机前方、在左右边界之内
+            (f0 - 0.16, f1 - f0),
+            (640 * f0 + F_PX * r0, 640 * (f1 - f0) + F_PX * (r1 - r0)),
+            (639 * f0 - F_PX * r0, 639 * (f1 - f0) - F_PX * (r1 - r0)),
+        ):
+            if abs(b) < 1e-12:
+                if a < 0:
+                    return []
+            elif b > 0:
+                lo = max(lo, -a / b)
+            else:
+                hi = min(hi, -a / b)
+        if lo >= hi:
+            return []
+        out = []
+        for t in (lo, hi):
+            f, r = f0 + t * (f1 - f0), r0 + t * (r1 - r0)
+            out.append((640 + F_PX * r / f, 120 + GROUND_K / f))
+        return out
 
     def view(self, low: bool) -> list[dict]:
         out = []
@@ -75,29 +114,33 @@ class MatchSim:
             fwd, lat = self._rel(b.x, b.y)
             size = 1.4 if b.cid == CID_CASUALTY else 1.0
             if low:
-                if 0.02 < fwd < 0.40:
-                    cy = 640 - 1500 * (fwd - 0.02)
+                if 0.10 < fwd < 0.55:
+                    cy = 640 - 1500 * (fwd - 0.13)
                     out.append(self._box(b.cid, 640 + 2400 * lat, 170 * size, cy - 80, cy + 80))
             elif fwd > 0.15 and not b.held:
                 w = F_PX * CUBE / fwd * size
-                y2 = 120 + GROUND_K / fwd
+                near = fwd - HALF_CUBE
+                if near < 0.15:
+                    continue
+                front = self._rim_ahead(b, fwd, lat)
+                if front is not None:   # 围栏高 20mm，会把底边抬高或挡住
+                    climb = max(0.0, min(1.0, (near - front) / RIM))
+                    near = max(near, (front + RIM * climb) * (1 + 0.111 * climb))
+                y2 = 120 + GROUND_K / near
                 out.append(self._box(b.cid, 640 + F_PX * lat / fwd, w, y2 - 1.1 * w / size, y2))
         if not low:
             for cid, s in ((CID_RED_ZONE, 1.0), (CID_BLUE_ZONE, -1.0)):
-                corners = [
-                    self._rel(x, y * s)
-                    for x in (-ZONE_HALF_W, 0.0, ZONE_HALF_W)
-                    for y in (ZONE_FRONT, ZONE_BACK)
-                ]
-                pts = [(640 + F_PX * r / f, 120 + GROUND_K / f) for f, r in corners if f > 0.15]
-                if len(pts) < 4:
+                w, front, back = ZONE_HALF_W, ZONE_FRONT, ZONE_BACK
+                ring = [(-w, front), (w, front), (w, back), (-w, back)]
+                pts = [p for k in range(4) for p in self._visible(ring[k - 1], ring[k], s)]
+                if len(pts) < 3:
                     continue
                 xs, ys = [q[0] for q in pts], [q[1] for q in pts]
                 z = self._box(cid, (min(xs) + max(xs)) / 2, max(xs) - min(xs), min(ys) - 25, max(ys))
-                mid = [q for q in corners[2:4] if q[0] > 0.15]
+                mid = self._visible((0.0, front), (0.0, back), s)
                 if z is not None:
                     if mid:
-                        div = sum(640 + F_PX * r / f for f, r in mid) / len(mid)
+                        div = sum(q[0] for q in mid) / len(mid)
                         z["div_xy"] = (int(div), (z["y1"] + z["y2"]) // 2)
                     out.extend(self._split(z, cid) if z["div_xy"] is not None else [z])
         out = [d for d in out if d is not None]
@@ -133,55 +176,91 @@ class MatchSim:
                 self.drive_since = None
             elif self.drive_since is None:
                 self.drive_since, self.start_lag = self.t, self.lag_rng.uniform(0.06, 0.15)
-            # 起步延迟取自实车日志（0.06~0.15s 后车轮才有输出），之后是固件的 160ms 斜坡
+            # 车轮有输出后仍要约 0.5s 才到满速（由日志中安全区前沿的变化反推）
             age = self.t - self.drive_since - self.start_lag if driving else 0.0
-            target_v = cmd.speed_pwm * self.speed_per_pwm * max(0.0, min(1.0, age / 0.16)) if driving else 0.0
+            target_v = cmd.speed_pwm * self.speed_per_pwm * max(0.0, min(1.0, age / 0.50)) if driving else 0.0
             if driving:
                 err = wrap_yaw_deg(cmd.target_yaw_deg - 2.5 - self.yaw)   # 直行时略微右偏
                 turn = max(-60.0 * dt, min(60.0 * dt, err))
         if cmd.mode == CTRL_MODE_TURN_YAW:
             self.drive_since = None
         if self.t - self.wheel_t >= 0.12:    # [S1] 状态行每 120ms 一条
-            pwm = int(target_v / self.speed_per_pwm)
+            pwm = cmd.speed_pwm if target_v else 0
             self.wheel, self.wheel_t = (pwm, pwm), self.t
-        self.vel += (target_v - self.vel) * min(1.0, dt / 0.08)
+        self.vel += (target_v - self.vel) * min(1.0, dt / 0.05)
+        a = math.radians(self.yaw)          # 绕车体中心转，相机随之平移
+        self.x += math.sin(a) * CENTER
+        self.y -= math.cos(a) * CENTER
         self.yaw = wrap_yaw_deg(self.yaw + turn)
         a = math.radians(self.yaw)
+        self.x -= math.sin(a) * CENTER
+        self.y += math.cos(a) * CENTER
         self.x = max(-WALL, min(WALL, self.x - math.sin(a) * self.vel * dt))
         self.y = max(-WALL, min(WALL, self.y + math.cos(a) * self.vel * dt))
 
     def _update_blocks(self, plow: int) -> None:
         a = math.radians(self.yaw)
-        gate_down = plow >= 75
+        gate_down = plow >= 80              # 75 度时框已抬离地面，倒车会把物块留在原地（录像 47.5s）
+        if plow <= 63 or (plow < 80 and self.vel < -0.02):
+            for b in self.blocks:
+                if b.held:
+                    b.held = False
+                    self.delivered.append((b.cid, self._in_bay(b)))
         closing = plow >= PLOW_CLOSE_DEG and not self.gate_closed   # 只有落框瞬间能框住物块
-        self.gate_closed = gate_down if not gate_down else self.gate_closed or closing
+        self.gate_closed = gate_down and (self.gate_closed or closing)
         for b in self.blocks:
             fwd, lat = self._rel(b.x, b.y)
-            if b.held and not gate_down:
-                b.held = False
-                self.delivered.append((b.cid, self._in_bay(b)))
-            elif not b.held and closing and 0.04 <= fwd <= 0.26 and abs(lat) <= 0.12:
+            size = CUBE if b.cid != CID_CASUALTY else 1.4 * CUBE
+            if not b.held and closing and PUSHER - 0.02 <= fwd <= TIP - 0.02 and abs(lat) <= 0.12:
                 b.held = True
             if b.held:
-                fwd, lat = 0.17, max(-0.05, min(0.05, lat))
-            elif gate_down and -0.02 < fwd < 0.27 and abs(lat) < 0.14:
-                fwd = 0.27    # 框已落下，外面的物块只会被框的前端顶着走
-            elif -0.02 < fwd < 0.10 and abs(lat) < 0.14:
-                fwd = 0.10    # 推铲顶着物块往前走
+                fwd, lat = HELD, max(-0.05, min(0.05, lat))
+            elif gate_down and 0.0 < fwd < TIP + 0.5 * size and abs(lat) < 0.14:
+                fwd = TIP + 0.5 * size    # 框已落下，外面的物块只会被框的前端顶着走
+            elif gate_down and 0.0 < fwd < TIP and 0.14 <= abs(lat) < 0.17:
+                lat = math.copysign(0.17, lat)   # 转向时被框边扫着走
+            elif -0.10 < fwd < PUSHER + 0.5 * size and abs(lat) < 0.14:
+                fwd = PUSHER + 0.5 * size
             else:
                 continue
             b.x = self.x - math.sin(a) * fwd + math.cos(a) * lat
             b.y = self.y + math.cos(a) * fwd + math.sin(a) * lat
             b.x, b.y = max(-WALL, min(WALL, b.x)), max(-WALL, min(WALL, b.y))   # 围挡
+        # 前面的物块被后面的顶着走
+        for p in self.blocks:
+            for q in self.blocks:
+                dx, dy = q.x - p.x, q.y - p.y
+                gap = math.hypot(dx, dy)
+                if p is not q and 1e-6 < gap < CUBE and (p.held or self._ahead(q) > self._ahead(p)) and not q.held:
+                    q.x, q.y = p.x + dx / gap * CUBE, p.y + dy / gap * CUBE
+        if any(b.cid == 3 and self.on_or_in_zone(b) for b in self.blocks):
+            self.hazard_in_zone_t = self.hazard_in_zone_t or self.t
+
+    def _ahead(self, b: Block) -> float:
+        return self._rel(b.x, b.y)[0]
 
     def _in_bay(self, b: Block) -> bool:
-        if not ZONE_FRONT < b.y * self.sign < ZONE_BACK or abs(b.x) >= ZONE_HALF_W:
+        """整块越过围栏、落在正确的舱内；压在围栏或隔板上不算。"""
+        edge = RIM + HALF_CUBE - 0.005
+        if not ZONE_FRONT + edge < b.y * self.sign < ZONE_BACK or abs(b.x) > ZONE_HALF_W - edge:
             return False
-        right = b.x * self.sign > 0
-        return right == (b.cid == CID_CASUALTY)
+        if abs(b.x) < HALF_CUBE:
+            return False
+        return (b.x * self.sign > 0) == (b.cid == CID_CASUALTY)
 
-    def in_any_zone(self, b: Block) -> bool:
-        return abs(b.x) < ZONE_HALF_W and ZONE_FRONT < abs(b.y) < ZONE_BACK
+    def on_or_in_zone(self, b: Block) -> bool:
+        return abs(b.x) < ZONE_HALF_W + HALF_CUBE and abs(b.y) + HALF_CUBE > ZONE_FRONT + 0.005
+
+    def score(self) -> int:
+        """按规则计分：绿 5、黑 10、橙 15；放错舱、压围栏或隔板每块 -10；蓝块进区本轮记 0。"""
+        if self.hazard_in_zone_t is not None:
+            return 0
+        total = 0
+        for b in self.blocks:
+            if b.held or b.y * self.sign < 0 or not self.on_or_in_zone(b):
+                continue
+            total += {0: 5, 1: 10, 2: 15}.get(b.cid, 0) if self._in_bay(b) else -10
+        return total
 
     def run(self, seconds: float = 180.0, dt: float = 0.033) -> None:
         dets, frame_t = [], 0.0

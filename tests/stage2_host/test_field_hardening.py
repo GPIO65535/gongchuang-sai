@@ -42,10 +42,10 @@ from pi_stage2.vision_pipeline import (
     compute_safe_zone_aim_x,
     detect_pile_blobs_cv,
     detect_safe_zones_geo,
+    complete_half_zone,
     item_in_target_bay,
     merge_zone_fragments,
     reclassify_zone_by_color,
-    resolve_partial_zone,
 )
 
 from sim_match import Block, MatchSim
@@ -126,8 +126,8 @@ def test_cropped_zone_never_aims_at_the_wrong_bay():
 
 
 def test_green_short_of_the_rim_is_not_confirmed_when_seen_obliquely():
-    # 取自闭环仿真：航向左偏约 25 度，绿块实际停在紫边外 7 厘米
-    zone = _box(CID_RED_ZONE, 405, 253, 1279, 451, div_xy=(760, 350))
+    # 取自闭环仿真：航向左偏约 25 度，绿块实际停在紫边外 7 厘米；安全区右侧被画面切掉
+    zone = dict(_box(CID_RED_ZONE, 405, 253, 1279, 451, div_xy=(760, 350)), full_sure=True)
     short = _box(CID_ORDINARY, 504, 313, 579, 395)
     assert not item_in_target_bay([zone, short], CID_RED_ZONE, CID_ORDINARY, off_axis_deg=25.0)
     # 正对时判据不变；斜视但确实在区内的仍能确认
@@ -136,16 +136,22 @@ def test_green_short_of_the_rim_is_not_confirmed_when_seen_obliquely():
     assert item_in_target_bay([zone, inside], CID_RED_ZONE, CID_ORDINARY, off_axis_deg=25.0)
 
 
-def test_split_zone_boxes_are_merged_so_first_green_is_confirmed():
-    """实车日志 t=251.43：安全区被中隔板拆成左右两框，首个绿块因此漏判。"""
+def test_split_zone_boxes_are_merged():
+    """实车日志 t=251.43：安全区被中隔板拆成左右两框。
+
+    当时那个绿块（842/265）按地面坐标正好压在中隔板上，合并后也不能确认；近处、整块在舱内的才能确认。
+    """
     left, right = _box(CID_RED_ZONE, 592, 150, 920, 284), _box(CID_RED_ZONE, 928, 150, 1228, 292)
     green = _box(CID_ORDINARY, 816, 214, 867, 265)
-    assert not item_in_target_bay([left, right, green], CID_RED_ZONE, CID_ORDINARY)
     dets = merge_zone_fragments([left, right, green])
     zones = [d for d in dets if d["cid"] == CID_RED_ZONE]
     assert len(zones) == 1 and (zones[0]["x1"], zones[0]["x2"]) == (592, 1228)
     assert 920 <= zones[0]["div_xy"][0] <= 928
-    assert item_in_target_bay(dets, CID_RED_ZONE, CID_ORDINARY)
+    assert not item_in_target_bay(dets, CID_RED_ZONE, CID_ORDINARY)
+    near = [_box(CID_RED_ZONE, 330, 220, 830, 440), _box(CID_RED_ZONE, 840, 220, 1262, 440)]
+    inside = _box(CID_ORDINARY, 560, 270, 630, 346)
+    assert not item_in_target_bay([*near, inside], CID_RED_ZONE, CID_ORDINARY)
+    assert item_in_target_bay(merge_zone_fragments([*near, inside]), CID_RED_ZONE, CID_ORDINARY)
     # 隔得太远、或颜色不同的框不能合并
     far = _box(CID_RED_ZONE, 60, 150, 300, 284)
     assert len(merge_zone_fragments([far, right])) == 2
@@ -169,12 +175,12 @@ def test_half_zone_is_resolved_by_recent_bearing_and_never_guessed():
 
 
 def test_half_zone_only_confirms_items_in_the_visible_bay():
-    half = _box(CID_RED_ZONE, 640, 180, 940, 320)
-    orange = _box(CID_CASUALTY, 750, 230, 840, 280)
-    green = _box(CID_ORDINARY, 450, 230, 500, 280)
+    half = _box(CID_RED_ZONE, 640, 220, 1130, 440)
+    orange = _box(CID_CASUALTY, 770, 270, 880, 346)
+    green = _box(CID_ORDINARY, 400, 270, 470, 346)
     dets = [half, orange, green]
     assert not item_in_target_bay(dets, CID_RED_ZONE, CID_CASUALTY)       # 左右未知，不确认
-    solved = [resolve_partial_zone(half, 620.0), orange, green]
+    solved = [complete_half_zone(half, "right", 0.0), orange, green]
     assert solved[0]["half"] == "right"
     assert item_in_target_bay(solved, CID_RED_ZONE, CID_CASUALTY)
     assert not item_in_target_bay(solved, CID_RED_ZONE, CID_ORDINARY)     # 左舱没真正看到，不确认
@@ -185,13 +191,13 @@ def test_block_beside_the_zone_is_never_confirmed_from_an_angle():
     rng, hits = random.Random(7), 0
     for _ in range(4000):
         sim = MatchSim(0, "red")
-        sim.x, sim.y, sim.yaw = rng.uniform(-0.8, 0.8), rng.uniform(-0.1, 0.75), rng.uniform(5, 40) * rng.choice((-1, 1))
+        sim.x, sim.y, sim.yaw = rng.uniform(-0.8, 0.8), rng.uniform(0.3, 0.75), rng.uniform(5, 40) * rng.choice((-1, 1))
         block = Block(rng.choice((CID_ORDINARY, CID_CASUALTY)), rng.uniform(-0.5, 0.5), rng.uniform(1.0, 1.42))
         sim.blocks = [block]
         if item_in_target_bay(sim.view(False), CID_RED_ZONE, block.cid, off_axis_deg=sim.yaw):
             hits += 1
             assert sim._in_bay(block)
-    assert hits > 60
+    assert hits > 25
 
 
 def test_wide_black_background_is_dropped_but_real_black_block_stays():
@@ -223,6 +229,7 @@ def test_interrupted_ramp_backs_off_with_plow_still_lifted():
     ctrl = Stage2Controller()
     ctrl.carrying_cid, ctrl.carrying_cids, ctrl.plow_prelifted = CID_ORDINARY, (CID_ORDINARY,), True
     _place(ctrl, "DELIVER", "RAMP_PUSH", 1.0, 1.5)
+    ctrl.last_zone_box = _box(CID_RED_ZONE, 200, 300, 1100, 540)    # 框已伸到紫边上方
     _step(ctrl, 1.1, serial_err="TX: timeout")
     cmd = _step(ctrl, 1.2)
     assert (ctrl.state, ctrl.phase) == ("DELIVER", "RETRY_BACK")
@@ -289,21 +296,6 @@ def test_prop_cooldown_backs_off_instead_of_pressing_again():
     assert 1.4 <= 0.05 * i <= 1.7
 
 
-def test_standing_push_is_timed_from_wheel_output():
-    """实车日志 t=310.07：站立推坡 0.48s 里车轮晚了约 0.15s 才转，橙块停在坡前。"""
-    zone = _box(CID_RED_ZONE, 0, 240, 936, 490, div_xy=(344, 360))
-    near = _box(CID_RED_ZONE, 0, 240, 1040, 560, div_xy=(400, 400))
-    for box, wheel_from, end in ((zone, 0.15, 0.63), (zone, 9.0, 0.73), (near, 0.15, 0.48)):
-        ctrl = Stage2Controller()
-        ctrl.carrying_cid, ctrl.carrying_cids = CID_CASUALTY, (CID_CASUALTY,)
-        _place(ctrl, "DELIVER", "APPROACH_ZONE", 0.9, 7.0)
-        t = 1.0
-        while t < 2.5 and ctrl.phase in ("APPROACH_ZONE", "RAMP_PUSH"):
-            _step(ctrl, t, [box], wheel_pwm=(6700, 4900) if t - 1.0 >= wheel_from else (0, 0), wheel_t=t)
-            t += 0.01
-        assert ctrl.phase == "UNLOAD" and t - 1.0 == pytest.approx(end, abs=0.03)
-
-
 def test_first_sight_does_not_jitter_the_turn_goal():
     """固件目标变化超过 2 度就重新刹车起转，回家转向中不能每帧微调。"""
     ctrl = Stage2Controller()
@@ -333,13 +325,14 @@ def test_unverified_first_green_gets_a_second_look():
     ctrl = Stage2Controller()
     ctrl.carrying_cid, ctrl.carrying_cids = CID_ORDINARY, (CID_ORDINARY,)
     _place(ctrl, "DELIVER", "RETREAT", 1.0, 2.05)
-    zone = lambda t: _box(CID_RED_ZONE, 320, int(220 - 20 * t), 960, int(360 - 20 * t))
-    for i in range(1, 23):
-        _step(ctrl, 1.0 + 0.05 * i, [zone(1.0 + 0.05 * i)])
-    assert ctrl.phase == "VERIFY"
-    green = _box(CID_ORDINARY, 430, 215, 475, 262)
-    for t in (2.15, 2.20):
-        cmd = _step(ctrl, t, [_box(CID_RED_ZONE, 320, 180, 960, 320), green])
+    zone, t = _box(CID_RED_ZONE, 330, 220, 1262, 440, div_xy=(796, 330)), 1.0
+    while ctrl.phase == "RETREAT":
+        t += 0.05
+        _step(ctrl, t, [zone])
+    assert ctrl.phase == "VERIFY" and t < 1.6      # 退到看得清的位置就停，不倒满全程
+    green = _box(CID_ORDINARY, 560, 270, 630, 346)
+    for i in range(1, 3):
+        cmd = _step(ctrl, t + 0.05 * i, [zone, green])
     assert ctrl.drop_verified and ctrl.phase == "UTURN" and cmd.plow_deg == PLOW_OPEN_DEG
 
 
@@ -486,7 +479,9 @@ def test_side_approach_swings_onto_bay_axis_but_frontal_is_unchanged():
 @pytest.mark.parametrize("seed", range(3))
 def test_closed_loop_match_delivers_in_order(alliance, full_speed_mps, split_zone, seed):
     """闭环仿真：快慢车速、安全区框完整或被拆开，都要保证先送绿块、确认属实、绝不停机。"""
-    sim = MatchSim(seed, alliance, full_speed_mps=full_speed_mps, split_zone=split_zone)
+    sim = MatchSim(
+        seed, alliance, full_speed_mps=full_speed_mps, split_zone=split_zone, cids=(0, 1, 0, 2, 0, 2, 1, 0, 3, 3)
+    )
     step, checks = sim.ctrl.step, {"was": False}
 
     def checked_step(now, dets, **kw):
@@ -505,6 +500,7 @@ def test_closed_loop_match_delivers_in_order(alliance, full_speed_mps, split_zon
     assert sim.delivered
     # 个别摆位（绿块紧贴橙块）本来就难单独框住，这里只要求硬规则和不停机
     assert sim.ctrl.state != "STOPPED"
+    assert sim.hazard_in_zone_t is None      # 蓝块进安全区（含压围栏）即本轮结束
 
 
 # ---------------------------------------------------------------- 通信、相机、主循环
