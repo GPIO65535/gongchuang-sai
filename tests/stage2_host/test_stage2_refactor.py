@@ -506,15 +506,19 @@ def test_stuck_prop_protection_and_strict_blue_guard(tmp_path: Path):
     cmd_open = ctrl.step(23.00, [], mcu_yaw_deg=1.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
     assert ctrl.phase == "BACK" and cmd_open.plow_deg == PLOW_OPEN_DEG
 
-    # 3. Whenever a big OpenCV pile is visible, KEEP RAMMING even if a stray isolated green exists on the side!
+    # 3. 开局先撞大堆；开局撞过之后，旁边有干净绿块就去抓，不再接着撞
     ctrl_ram = Stage2Controller(log_dir=tmp_path)
-    ctrl_ram.opening_done = True
+    ctrl_ram.opening_done = False
     stray_green = _box(CID_ORDINARY, 180, 360, 240, 420)
     big_blob = [{"x1": 500, "y1": 290, "x2": 820, "y2": 430, "cx": 660.0, "cy": 360.0, "bw": 320, "area": 32000, "pile_score": 3.8}]
     ctrl_ram.step(1.0, [stray_green], mcu_yaw_deg=-90.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=big_blob)
     assert ctrl_ram.state == "RAM" and ctrl_ram.phase == "AIM"
+    ctrl_grab = Stage2Controller(log_dir=tmp_path)
+    ctrl_grab.opening_done = True
+    ctrl_grab.step(1.0, [stray_green], mcu_yaw_deg=-90.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=big_blob)
+    assert ctrl_grab.state == "APPROACH"
 
-    # 4. Strict blue hazard guard: target within 175px of blue is rejected; blue near open gate triggers in_gray_pocket
+    # 4. Strict blue hazard guard: target touching blue is rejected; blue near open gate triggers in_gray_pocket
     g_near_blue = _box(CID_ORDINARY, 560, 360, 620, 420)
     b_beside = _box(CID_HAZARD, 700, 365, 760, 425)
     assert choose_target([g_near_blue, b_beside], need_first_green=True) is None

@@ -62,12 +62,15 @@ def test_detour_keeps_the_side_it_has_chosen(shift):
     assert first * second > 0.0
 
 
-def test_fully_blocked_door_is_reported_instead_of_forcing_through():
+def test_fully_blocked_door_is_checked_once_then_given_up():
+    """记忆里的障碍常常不准，先开过去看；亲眼见到被挡住、仍无路可走才放弃。"""
     wall = [(ORANGE, 0.12, v) for v in (-0.45, -0.35, -0.25, -0.15, -0.05, 0.05)]
     ctrl = _ctrl(1.4, wall, side=LEFT, carrying=GREEN, green_done=False)
+    ctrl._start_deliver("test")
+    assert ctrl.state == "DELIVER"
+    ctrl.deliver_detours = 1
     cmd = ctrl._start_deliver("test")
-    assert ctrl.state == "RECOVER" and ctrl.reason == "deliver_blocked"
-    assert cmd.speed_pwm <= 0
+    assert ctrl.state == "RECOVER" and ctrl.reason == "deliver_blocked" and cmd.speed_pwm <= 0
 
 
 @pytest.mark.parametrize("offset, clean", [(0.20, False), (0.30, True)])

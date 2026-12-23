@@ -140,52 +140,55 @@ def test_pile_close_to_the_zone_is_not_pushed_in(other):
 
 
 def test_green_too_near_blue_to_grab_is_rammed_not_ignored():
-    """仿真发现：离蓝块 0.2 米的绿块既不敢抓、又不算“挤在一起”，车会一直转到终场。"""
+    """仿真发现：贴着蓝块的绿块既不敢抓、又不算“挤在一起”，车会一直转到终场。"""
     ctrl = Stage2Controller()
-    dets = [_zone(1.90), _at(CID_ORDINARY, 0.55, 0.12), _at(CID_HAZARD, 0.75, 0.04)]
+    dets = [_zone(1.90), _at(CID_ORDINARY, 0.55, 0.12), _at(CID_HAZARD, 0.62, 0.02)]
     assert "RAM" in _hold(ctrl, dets, 1.5)
 
 
-def test_opening_charge_swings_both_ways_to_open_the_pile():
-    """参考视频：撞进堆里后左右摆动，把两侧物块拨开。"""
+def test_opening_charge_backs_off_at_once_without_swinging():
+    """12-23 实车：撞完左右摆动没有用，一次白花 1.5 秒。撞完直接退一小段去抓。"""
     sim = PileSim(3, "red", full_speed_mps=1.4)
-    yaws, step = [], sim.ctrl.step
+    phases, step = [], sim.ctrl.step
 
     def spy(now, dets, **kw):
         cmd = step(now, dets, **kw)
-        if sim.ctrl.phase == "SHAKE":
-            yaws.append(sim.ctrl.yaw)
+        if not phases or phases[-1] != (sim.ctrl.state, sim.ctrl.phase):
+            phases.append((sim.ctrl.state, sim.ctrl.phase))
         return cmd
 
     sim.ctrl.step = spy
     start = [(b.x, b.y) for b in sim.blocks]
     sim.run(6.0)
-    assert sim.ctrl.ram_count >= 1 and max(yaws) - min(yaws) > 30.0
+    i = phases.index(("RAM", "BRAKE"))
+    assert phases[i + 1] == ("RAM", "BACK") and phases[i + 2][0] != "RAM"
     moved = sum((b.x - x) ** 2 + (b.y - y) ** 2 > 0.05 ** 2 for b, (x, y) in zip(sim.blocks, start))
     assert moved >= 4
 
 
-def test_third_ram_at_the_same_spot_uses_the_pusher_plate():
-    """尖角撞了两次还没散开，就抬框用推板顶进去再摆动。"""
-    ctrl = Stage2Controller()
+def test_small_clump_is_rammed_once_then_grabbed():
+    """12-23 实车：同样两三块反复撞，112 秒撞了 17 次。小堆撞一次，之后直接抓。"""
     dets = [_zone(1.90), _at(CID_ORDINARY, 0.70, 0.0), _at(CID_CASUALTY, 0.70, 0.07)]
-    _step(ctrl, 1.0, [_zone(1.90)])
-    for used, plow in ((1, PLOW_CLOSE_DEG), (2, PLOW_OPEN_DEG)):
-        ctrl._rescan("test")
+    for used, state in ((0, "RAM"), (1, "APPROACH")):
+        ctrl = Stage2Controller()
+        _step(ctrl, 1.0, [_zone(1.90)])
+        ctrl.opening_done = True
         ctrl.ram_spots = [(*ctrl._to_world((0.70, 0.03)), 1.0)] * used
-        cmd = _step(ctrl, 1.0 + 0.1 * used, dets)
-        assert ctrl.state == "RAM" and cmd.plow_deg == plow
+        ctrl._rescan("test")
+        _step(ctrl, 1.1, dets)
+        assert ctrl.state == state
 
 
-def test_failed_delivery_rams_the_blockers_before_grabbing_again():
+def test_clean_block_is_grabbed_even_when_a_clump_is_in_view():
+    """有能直接抓的就去抓，不为了撞而撞。"""
     ctrl = Stage2Controller()
     _step(ctrl, 1.0)
+    ctrl.opening_done = True
     clean = _at(CID_ORDINARY, 0.60, -0.30)
-    blockers = [_at(CID_CASUALTY, 0.75, 0.10), _at(CID_CORE, 0.75, 0.17)]
-    ctrl._start_recover("deliver_timeout")
+    clump = [_at(CID_CASUALTY, 0.75, 0.10), _at(CID_CORE, 0.75, 0.17)]
     ctrl._rescan("recover_done")
-    _step(ctrl, 1.1, [_zone(1.95), clean, *blockers])
-    assert ctrl.state == "RAM"
+    _step(ctrl, 1.1, [_zone(1.95), clean, *clump])
+    assert ctrl.state == "APPROACH"
 
 
 # ---------------------------------------------------------------- 卡住时的两种脱困
