@@ -242,7 +242,8 @@ def test_wrong_item_is_checked_every_time_not_just_once():
         ctrl.carrying_cid, ctrl.carrying_cids, ctrl.brush_count = CID_ORDINARY, (CID_ORDINARY,), 9
         for i in range(4):
             _step(ctrl, t0 + 0.04 * (i + 1), dets)
-        assert ctrl.phase != "RAMP_PUSH" and ctrl.reason == "wrong_item_ahead"
+        # 有路就绕，没路就放下货物先清障；无论哪种都不能上坡
+        assert ctrl.phase != "RAMP_PUSH" and ctrl.reason in ("wrong_item_ahead", "deliver_blocked")
 
 
 def test_clipped_zone_box_does_not_pull_the_aim_to_the_visible_part():

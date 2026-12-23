@@ -133,24 +133,29 @@ class MatchSim:
                 out.append(self._box(b.cid, 640 + F_PX * lat / fwd, w, y2 - 1.1 * w / size, y2))
         if not low:
             for cid, s in ((CID_RED_ZONE, 1.0), (CID_BLUE_ZONE, -1.0)):
-                w, front, back = ZONE_HALF_W, ZONE_FRONT, ZONE_BACK
-                ring = [(-w, front), (w, front), (w, back), (-w, back)]
-                pts = [p for k in range(4) for p in self._visible(ring[k - 1], ring[k], s)]
-                if len(pts) < 3:
+                front, back = ZONE_FRONT, ZONE_BACK
+                z = self._zone_box(cid, -ZONE_HALF_W, ZONE_HALF_W, s)
+                if z is None:
                     continue
-                xs, ys = [q[0] for q in pts], [q[1] for q in pts]
-                z = self._box(cid, (min(xs) + max(xs)) / 2, max(xs) - min(xs), min(ys) - 25, max(ys))
                 mid = self._visible((0.0, front), (0.0, back), s)
-                if z is not None:
-                    if mid:
-                        div = sum(q[0] for q in mid) / len(mid)
-                        z["div_xy"] = (int(div), (z["y1"] + z["y2"]) // 2)
-                    out.extend(self._split(z, cid) if z["div_xy"] is not None else [z])
+                if mid:
+                    div = sum(q[0] for q in mid) / len(mid)
+                    z["div_xy"] = (int(div), (z["y1"] + z["y2"]) // 2)
+                out.extend(self._split(z, cid, s) if z["div_xy"] is not None else [z])
         out = [d for d in out if d is not None]
         merge = getattr(vision_pipeline, "merge_zone_fragments", None)
         return merge(out) if merge is not None else out
 
-    def _split(self, z: dict, cid: int) -> list[dict]:
+    def _zone_box(self, cid: int, x0: float, x1: float, s: float) -> dict | None:
+        """安全区（或其中一半）看得见的部分的外接框。"""
+        ring = [(x0, ZONE_FRONT), (x1, ZONE_FRONT), (x1, ZONE_BACK), (x0, ZONE_BACK)]
+        pts = [p for k in range(4) for p in self._visible(ring[k - 1], ring[k], s)]
+        if len(pts) < 3:
+            return None
+        xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+        return self._box(cid, (min(xs) + max(xs)) / 2, max(xs) - min(xs), min(ys) - 25, max(ys))
+
+    def _split(self, z: dict, cid: int, s: float) -> list[dict]:
         if not self.split_zone or cid != self.home or not self.delivered:
             return [z]
         if self.t >= self.split_until:
@@ -158,8 +163,11 @@ class MatchSim:
             self.split_kind = self.split_rng.choices(("full", "both", "right", "left"), (3, 2, 3, 2))[0]
         if self.split_kind == "full":
             return [z]
-        div = z["div_xy"][0]
-        left, right = dict(z, x2=div - 8, div_xy=None), dict(z, x1=div + 8, div_xy=None)
+        # 每一半各自贴着看得见的部分：斜着看时两半的下沿不一样高，不能都用整框的下沿
+        halves = [self._zone_box(cid, -ZONE_HALF_W, -0.01, s), self._zone_box(cid, 0.01, ZONE_HALF_W, s)]
+        left, right = sorted((h for h in halves if h), key=lambda h: h["x1"] + h["x2"]) if all(halves) else (None, None)
+        if left is None:
+            return [z]
         parts = {"both": [left, right], "left": [left], "right": [right]}[self.split_kind]
         return [p for p in parts if p["x2"] - p["x1"] >= 24]
 
@@ -295,6 +303,9 @@ FRAME = ((0.10, -0.07), (TIP - 0.09, -0.07), (TIP, 0.0), (TIP - 0.09, 0.07), (0.
 BODY = ((-0.05, -0.12), (PUSHER, -0.12), (PUSHER, 0.12), (-0.05, 0.12))
 
 
+RIVAL_GAP = 0.34      # 两车中心近于此值就是碰上了
+
+
 class PileSim(MatchSim):
     """物块开局挤成一堆的整场仿真：物块之间、物块与车体按碰撞推挤，撞出去后靠摩擦停下。
 
@@ -302,7 +313,7 @@ class PileSim(MatchSim):
     """
 
     def __init__(self, seed: int, alliance: str, *, full_speed_mps: float = 1.6, split_zone: bool = False,
-                 jam_prob: float = 0.0, corner: int | None = None) -> None:
+                 jam_prob: float = 0.0, corner: int | None = None, rival: bool = False) -> None:
         super().__init__(seed, alliance, full_speed_mps=full_speed_mps, split_zone=split_zone)
         self.blocks = [Block(c, 0.041 * x, 0.041 * y) for c, x, y in PILE_LAYOUT]
         self.speed = {id(b): (0.0, 0.0) for b in self.blocks}
@@ -312,6 +323,10 @@ class PileSim(MatchSim):
         self.x, self.y = sx * d, sy * d
         self.yaw = wrap_yaw_deg(math.degrees(math.atan2(self.x, -self.y)) + self.rng.uniform(-8.0, 8.0))
         self.jam_rng, self.jam_prob = random.Random(seed + 4000), jam_prob
+        # 对方的车：检测不到，只会挡路；每隔几秒换个地方
+        self.rival_rng = random.Random(seed + 5000)
+        self.rival = [0.9 * -sx, 0.9 * -sy, 0.0, 0.0, 0.0] if rival else None      # x, y, 目标 x, 目标 y, 换位时刻
+        self.touch_s = self.touch_max_s = self.touch_total_s = 0.0
         self.jammed: Block | None = None
         self.jam_exit = 0.0
         self.jam_s = 0.0
@@ -377,7 +392,33 @@ class PileSim(MatchSim):
                 best = (gap, nf, nr)
         return -best[0] * best[1], -best[0] * best[2]
 
+    def _move_rival(self, dt: float) -> None:
+        r = self.rival
+        if self.t >= r[4]:
+            r[2], r[3], r[4] = self.rival_rng.uniform(-1.0, 1.0), self.rival_rng.uniform(-0.8, 0.8), self.t + self.rival_rng.uniform(4.0, 9.0)
+        d = math.hypot(r[2] - r[0], r[3] - r[1])
+        step = min(d, 0.5 * dt)
+        nx, ny = (r[0] + (r[2] - r[0]) / d * step, r[1] + (r[3] - r[1]) / d * step) if d > 1e-6 else (r[0], r[1])
+        if math.hypot(nx - self.x, ny - self.y) > RIVAL_GAP:      # 对方碰到我们就停下，不顶着走
+            r[0], r[1] = nx, ny
+
     def _move(self, cmd, dt: float) -> None:
+        if self.rival is not None:
+            self._move_rival(dt)
+            x, y = self.x, self.y
+            self._move_free(cmd, dt)
+            a = math.radians(self.yaw)
+            cx, cy = self.x - 0.10 * math.sin(a), self.y + 0.10 * math.cos(a)      # 车头部位
+            gap, was = math.hypot(cx - self.rival[0], cy - self.rival[1]), math.hypot(x - 0.10 * math.sin(a) - self.rival[0], y + 0.10 * math.cos(a) - self.rival[1])
+            hit = gap < RIVAL_GAP and gap < was + 1e-9 and abs(self.vel) > 0.05
+            if hit:
+                self.x, self.y, self.vel = x, y, 0.2 * self.vel
+            self.touch_s = self.touch_s + dt if hit or (gap < RIVAL_GAP + 0.01 and self.touch_s > 0.0) else 0.0
+            self.touch_max_s, self.touch_total_s = max(self.touch_max_s, self.touch_s), self.touch_total_s + (dt if hit else 0.0)
+            return
+        self._move_free(cmd, dt)
+
+    def _move_free(self, cmd, dt: float) -> None:
         if self.jammed is None:
             before = (self.yaw, self.x, self.y)
             super()._move(cmd, dt)

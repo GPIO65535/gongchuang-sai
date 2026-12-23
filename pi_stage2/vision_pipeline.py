@@ -170,7 +170,7 @@ def in_closed_box(det: Mapping[str, Any]) -> bool:
     if in_gray_pocket(det, closed=True):
         return True
     x, y2 = bbox_center(det)[0], float(det["y2"])
-    return int(det["cid"]) in ITEM_CIDS and y2 >= 240.0 and point_in_polygon(x, y2 - 10.0, GRAY_CLOSED)
+    return int(det["cid"]) in ITEM_CIDS and y2 >= 190.0 and point_in_polygon(x, y2 - 10.0, GRAY_CLOSED)
 
 
 def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:
