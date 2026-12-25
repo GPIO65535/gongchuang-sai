@@ -54,6 +54,14 @@ GRAY_CLOSED = (
     (998, 310),
     (1074, 676),
 )
+# 首绿防多带/防夹带黑块外扩包络：沿灰框五边形外扩约 50px 并封死 y=676..720 车头根部盲区
+GRAY_FIRST_GUARD = (
+    (205, 720),
+    (250, 295),
+    (650, 65),
+    (1050, 295),
+    (1125, 720),
+)
 GRAY_TOOTH_LEFT = 269
 GRAY_TOOTH_RIGHT = 1066
 
@@ -172,6 +180,23 @@ def in_closed_box(det: Mapping[str, Any]) -> bool:
         return True
     x, y2 = bbox_center(det)[0], float(det["y2"])
     return int(det["cid"]) in ITEM_CIDS and y2 >= 190.0 and point_in_polygon(x, y2 - 10.0, GRAY_CLOSED)
+
+
+def in_first_green_guard(det: Mapping[str, Any], *, closed: bool) -> bool:
+    """首绿阶段检查低头画面灰框内、车头底部及紧贴框壁处是否有物块（对小黑块不做宽高和中心区裁剪）。"""
+    cid = int(det["cid"])
+    if cid not in ITEM_CIDS or float(det.get("score") or 1.0) < 0.25:
+        return False
+    x, y = bbox_center(det)
+    y2 = float(det["y2"])
+    min_y2 = 175.0 if closed else 220.0
+    if y2 < min_y2:
+        return False
+    foot_y = min(716.0, max(min_y2, y2 - 6.0))
+    return (
+        point_in_polygon(x, min(716.0, y), GRAY_FIRST_GUARD)
+        or point_in_polygon(x, foot_y, GRAY_FIRST_GUARD)
+    )
 
 
 def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:

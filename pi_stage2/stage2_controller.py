@@ -50,6 +50,7 @@ from .vision_pipeline import (
     ZONE_WIDTH_M,
     bbox_center,
     bbox_center_distance,
+    bbox_iou,
     box_gap,
     compute_home_zone_yaw,
     complete_half_zone,
@@ -57,6 +58,7 @@ from .vision_pipeline import (
     ground_point,
     half_zone_sides,
     in_closed_box,
+    in_first_green_guard,
     in_gray_pocket,
     item_in_target_bay,
     obstacle_intersects_corridor,
@@ -94,6 +96,17 @@ RAM_GAP_S = 5.5               # 中场两次小团块撞散之间的最短间隔
 ITEM_MEM_S = 12.0             # 轻量级目标记忆时长，减少原地空扫
 ITEM_MEM_MAX_M = 1.80
 DUP_SCORE = 0.50              # 低头同一物块两面双框去重门限
+# 首趟只能送 1 块绿，多带绿块或夹带黑/橙块即本轮结束；以下保护仅在 delivered_ordinary < 1 时生效
+FIRST_ISO_M = 0.20            # 首绿单块周围净空半径（防连带铲入相邻小黑块或第二块绿）
+FIRST_TOUCH_M = 0.18          # 首绿阶段相邻物块判定为需先撞散聚团的地面间距
+FIRST_CUBE_MAX_W = 415.0      # 首绿合框低头画面中单块绿的最大并集宽度
+FIRST_CUBE_MAX_H = 375.0      # 首绿合框低头画面中单块绿的最大并集高度
+FIRST_CHECK_FRAMES = 3        # 首绿合框后需连续确认的新鲜单绿帧数
+FIRST_CHECK_S = 0.20          # 首绿合框后最短观察时长，降低第二块或阴影黑块漏检风险
+FIRST_AHEAD_Y2 = 625          # 首趟高位画面：底边高于此处的绿块在灰框尖前方，低于此处为框内货
+FIRST_AHEAD_MAX_M = 0.85      # 首趟回舱途中提前规避前方推物走廊内挡路物块的最大距离
+FIRST_AHEAD_LAT_M = 0.165     # 首趟前方会被灰框尖带走的走廊半宽
+FIRST_MAX_DETOURS = 2         # 首趟前方有挡路物块最多绕行次数，仍挡路则开框放下重抓
 HOME_YAW_CLAMP_DEG = 28.0     # Reject corner departure zones (+-38..50 deg off nominal axis)
 
 BLUE_SAFE_PX = 60             # High-cam lateral buffer around blue hazards along approach corridor
@@ -415,8 +428,8 @@ def choose_target(
         # 尚未转正到视野中部的边缘目标降低锁定粘性，避免转向途中先扫到边缘 5 分绿块就死锁不切正面高分橙/黑块
         track_gain = (0.45 * TRACK_BONUS if center_err > 260.0 else TRACK_BONUS) if tracked else 0.0
         nd_m = _neighbor_dist_m(d)
-        crowded = nd_m <= TOUCH_M
-        isolated_bonus = 110.0 if nd_m >= 0.19 else 0.0
+        crowded = nd_m <= (FIRST_TOUCH_M if need_first_green else TOUCH_M)
+        isolated_bonus = 110.0 if nd_m >= (0.22 if need_first_green else 0.19) else 0.0
         # 规则分值：绿 5、黑 10、橙 15；单趟往返均需 15~20s，首绿解锁后显著优先高分橙/黑块
         bonus = {CID_ORDINARY: 0.0, CID_CORE: 340.0}.get(int(d["cid"]), 520.0)
         return (
@@ -495,6 +508,68 @@ def drop_duplicates(items: list[dict]) -> list[dict]:
     return out
 
 
+def count_first_greens_in_guard(dets: list[dict]) -> int:
+    """首绿合框低头画面：统计灰框及贴框包络内的独立绿块数，合并单块双面框但绝不吞并双块。"""
+    greens = [
+        d
+        for d in dets
+        if int(d["cid"]) == CID_ORDINARY
+        and float(d.get("score") or 1.0) >= 0.25
+        and (in_closed_box(d) or in_first_green_guard(d, closed=True))
+    ]
+    groups: list[list[Any]] = []
+    for d in sorted(greens, key=lambda o: -float(o.get("score") or 1.0)):
+        x1, y1, x2, y2 = (float(d[k]) for k in ("x1", "y1", "x2", "y2"))
+        dw, dh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        d_area = dw * dh
+        for g in groups:
+            gx1, gy1, gx2, gy2, g_max_w, members = g
+            ux1, uy1, ux2, uy2 = min(x1, gx1), min(y1, gy1), max(x2, gx2), max(y2, gy2)
+            if (ux2 - ux1) > FIRST_CUBE_MAX_W or (uy2 - uy1) > FIRST_CUBE_MAX_H:
+                continue
+            same_cube = False
+            for m in members:
+                mx1, my1, mx2, my2 = (float(m[k]) for k in ("x1", "y1", "x2", "y2"))
+                mw, mh = max(1.0, mx2 - mx1), max(1.0, my2 - my1)
+                inter_w = max(0.0, min(x2, mx2) - max(x1, mx1))
+                inter_h = max(0.0, min(y2, my2) - max(y1, my1))
+                contain = (inter_w * inter_h) / max(1.0, min(d_area, mw * mh))
+                if (bbox_iou(d, m) >= 0.35 or contain >= 0.65) and abs(y2 - my2) <= 45.0:
+                    same_cube = True
+                    break
+                if (
+                    max(dw, mw) <= 275.0
+                    and max(g_max_w, dw) <= 275.0
+                    and inter_w >= 0.20 * min(dw, mw)
+                    and abs(y2 - my2) <= 32.0
+                    and abs(y1 - my1) <= 38.0
+                ):
+                    same_cube = True
+                    break
+            if same_cube:
+                g[0], g[1], g[2], g[3] = ux1, uy1, ux2, uy2
+                g[4] = max(g_max_w, dw)
+                members.append(d)
+                break
+        else:
+            groups.append([x1, y1, x2, y2, dw, [d]])
+    return len(groups)
+
+
+def _has_non_green_in_first_guard(dets: list[dict], *, closed: bool) -> bool:
+    """首绿低头画面：灰框内、车头底部或贴框处是否出现任何黑、橙、蓝异色物块。"""
+    return any(
+        int(d["cid"]) in ITEM_CIDS
+        and int(d["cid"]) != CID_ORDINARY
+        and (
+            in_first_green_guard(d, closed=closed)
+            or (closed and in_closed_box(d))
+            or (not closed and in_gray_pocket(d, closed=False))
+        )
+        for d in dets
+    )
+
+
 def detect_ram_cluster(cv_blobs: list[dict]) -> tuple[float, int] | None:
     """返回最大的 OpenCV 大堆 (cx, y2)；只看连通区域，不看 YOLO 框数，开局也一样。"""
     top = max(cv_blobs, key=lambda b: (float(b.get("pile_score", 0.0)), int(b["area"])), default=None)
@@ -514,12 +589,14 @@ def detect_yolo_cluster(
 
     返回 (cx, max_y2, is_big, has_blue)；没有挤在一起的团块时返回 None。
     """
+    min_score = 0.25 if need_first_green else 0.30
+    pair_thr = FIRST_TOUCH_M if need_first_green else TOUCH_M
     items: list[tuple[dict, tuple[float, float]]] = []
     for d in dets:
         cid = int(d["cid"])
         if cid not in ITEM_CIDS:
             continue
-        if float(d.get("score") or 1.0) < 0.30 or int(d["y2"]) < 180:
+        if float(d.get("score") or 1.0) < min_score or int(d["y2"]) < 180:
             continue
         if not (60.0 <= _cx(d) <= 1220.0) or _in_any_zone(d, dets):
             continue
@@ -539,7 +616,7 @@ def detect_yolo_cluster(
         for j in range(i + 1, n):
             dj, pj = items[j]
             cj = int(dj["cid"])
-            thr = TOUCH_BLUE_M if (ci == CID_HAZARD or cj == CID_HAZARD) else TOUCH_M
+            thr = TOUCH_BLUE_M if (ci == CID_HAZARD or cj == CID_HAZARD) else pair_thr
             close_g = math.hypot(pi[0] - pj[0], pi[1] - pj[1]) <= thr
             touch_px = box_gap(di, dj) <= 0.15 and abs(int(di["y2"]) - int(dj["y2"])) <= 80
             if close_g or touch_px:
@@ -646,6 +723,12 @@ class Stage2Controller:
         self.carry_t = -1e9
         self.grab_prev_cargo: int | None = None
         self.grab_invalid_hits = 0
+        self.first_push_bad_hits = 0
+        self.first_check_hits = 0
+        self.first_check_strict = False
+        self.first_detoured_once = False
+        self.first_blind_suspect = False
+        self.first_approach_dirty_hits = 0
         self._grab_push_t0 = -1.0
         self.grab_boost_pwm = 0
         self._grab_ref: tuple[float, int, int] | None = None
@@ -1414,15 +1497,51 @@ class Stage2Controller:
 
     def _wrong_item_ahead(self, zone: dict) -> bool:
         """灰框前方、安全区前沿之外，是否有应该送进另一个舱的物块。"""
-        line = zone_front_line(zone, self._off_axis_deg(self.yaw))
+        return self._find_wrong_blocker_ahead(zone) is not None
+
+    def _find_wrong_blocker_ahead(self, zone: dict | None) -> dict | None:
+        """返回灰框前方走廊内会违规同推入舱的挡路物块；首趟只能送 1 块绿，任何物块（含闪现黑块）都算。"""
+        line = zone_front_line(zone, self._off_axis_deg(self.yaw)) if zone is not None else None
         casualty = self.carrying_cid == CID_CASUALTY
+        first = self.delivered_ordinary < 1
+        held_green_visible = first and sum(
+            1 for d in self.dets if int(d["cid"]) == CID_ORDINARY and int(d["y2"]) >= FIRST_AHEAD_Y2
+        ) >= 1
+        best: dict | None = None
         for d in self.dets:
-            if int(d["cid"]) not in ITEM_CIDS or int(d["cid"]) == CID_HAZARD:
+            cid = int(d["cid"])
+            if cid not in ITEM_CIDS or cid == CID_HAZARD:
                 continue    # 蓝块由 _hazard_blocks_delivery 更严格地处理
+            if first and float(d.get("score") or 1.0) < 0.25:
+                continue
             pt = ground_point(_cx(d), float(d["y2"]))
-            if (int(d["cid"]) == CID_CASUALTY) != casualty and abs(pt[1]) <= FRONT_HALF_M and line.depth(pt) < 0.0:
-                return True
-        return False
+            if line is not None and line.depth(pt) >= -0.005:
+                continue
+            if not first:
+                if (cid == CID_CASUALTY) != casualty and abs(pt[1]) <= FRONT_HALF_M:
+                    return d
+                continue
+            if pt[0] > FIRST_AHEAD_MAX_M or abs(pt[1]) > FIRST_AHEAD_LAT_M:
+                continue
+            y2 = int(d["y2"])
+            # 非绿块（黑/橙）绝不可能是手里端着的单绿，无 y2 上限；绿块若高于框内区、或同屏已有框内绿块，则是第二块绿
+            is_extra_green = cid == CID_ORDINARY and (
+                y2 < FIRST_AHEAD_Y2
+                or (
+                    held_green_visible
+                    and sum(
+                        1
+                        for o in self.dets
+                        if int(o["cid"]) == CID_ORDINARY
+                        and abs(ground_point(_cx(o), float(o["y2"]))[1]) <= 0.22
+                    )
+                    >= 2
+                )
+            )
+            if cid != CID_ORDINARY or is_extra_green:
+                if best is None or y2 > int(best["y2"]):
+                    best = d
+        return best
 
     def _frame_rim_m(self) -> float | None:
         """灰框正前方紫边离相机的距离；推坡中用闭环值，其余只信刚看到且车身大致正对的安全区。"""
@@ -1585,31 +1704,46 @@ class Stage2Controller:
             self.last_small_ram_t = self.now
         self.tangle_ram_ready = False
 
-    def _is_isolated_single(self, target: dict) -> bool:
+    def _is_isolated_single(self, target: dict, *, min_dist_m: float = TOUCH_M) -> bool:
         tpt = ground_point(_cx(target), float(target["y2"]))
         for o in self.dets:
             if o is target or int(o["cid"]) not in ITEM_CIDS:
                 continue
+            if float(o.get("score") or 1.0) < 0.25:
+                continue
             opt = ground_point(_cx(o), float(o["y2"]))
-            thr = TOUCH_BLUE_M if int(o["cid"]) == CID_HAZARD else TOUCH_M
+            thr = max(min_dist_m, TOUCH_BLUE_M) if int(o["cid"]) == CID_HAZARD else min_dist_m
             if math.hypot(tpt[0] - opt[0], tpt[1] - opt[1]) <= thr:
                 return False
         return True
 
     def _is_clean_target(self, target: dict, need_green: bool) -> bool:
-        """是否是可以放心直接单抓的干净独立目标（周围不挤、通道里没有混装异类块）。"""
-        if not self._is_isolated_single(target):
+        """是否是可以放心直接单抓的干净独立目标（周围不挤、通道里没有混装异类块；首绿绝不允许任何伴随块）。"""
+        iso_m = FIRST_ISO_M if need_green else TOUCH_M
+        if not self._is_isolated_single(target, min_dist_m=iso_m):
             return False
-        mates = (CID_ORDINARY,) if need_green else (CID_ORDINARY, CID_CORE)
-        if int(target["cid"]) == CID_CASUALTY:
-            mates = ()
-        return not any(
+        mates = () if (need_green or int(target["cid"]) == CID_CASUALTY) else (CID_ORDINARY, CID_CORE)
+        margin_px = 48 if need_green else 30
+        if any(
             o is not target
             and int(o["cid"]) in (CID_ORDINARY, CID_CORE, CID_CASUALTY)
             and int(o["cid"]) not in mates
-            and obstacle_intersects_corridor(target, o, target_margin_px=30)
+            and obstacle_intersects_corridor(target, o, target_margin_px=margin_px)
             for o in self.dets
-        )
+        ):
+            return False
+        if not need_green:
+            return True
+        # 首绿附加检查：目标后方兜块冲程（0.26m）内同样不得有任何物块（含低分小黑块与第二块绿）
+        tpt = ground_point(_cx(target), float(target["y2"]))
+        slope = tpt[1] / max(0.15, tpt[0])
+        for o in self.dets:
+            if o is target or int(o["cid"]) not in ITEM_CIDS or float(o.get("score") or 1.0) < 0.25:
+                continue
+            opt = ground_point(_cx(o), float(o["y2"]))
+            if -0.05 <= opt[0] - tpt[0] <= 0.26 and abs(opt[1] - slope * opt[0]) <= 0.175:
+                return False
+        return True
 
     # ------------------------------------------------------------------
     # State 1: SCAN
@@ -1733,8 +1867,14 @@ class Stage2Controller:
             if ram_cmd is not None:
                 return ram_cmd
 
-        # 4. 实在不能撞（例如紧贴安全区或刚撞过一次），还有合法目标就去抓
-        if goal is not None and not self.opponent_ahead:
+        # 4. 实在不能撞（例如紧贴安全区或刚撞过一次），还有合法目标就去抓；
+        # 首绿阶段若目标旁边粘着别的物块，优先转头找场上散落的单块绿，仅在多次换位仍无单块时才兜底尝试
+        first_fallback_ok = (
+            not need_green
+            or self._is_clean_target(goal, True)
+            or (self.relocate_count >= 2 and self.fruitless_sweeps >= 4)
+        ) if goal is not None else False
+        if goal is not None and not self.opponent_ahead and first_fallback_ok:
             return self._start_approach(goal)
 
         if self.phase in ("MOVE_TURN", "MOVE"):
@@ -1891,6 +2031,7 @@ class Stage2Controller:
         self.last_seen_t = self.now
         self.turn_goal = None
         self.turn_side = False
+        self.first_approach_dirty_hits = 0
         return self._enter("APPROACH", "", "target_locked", 4.0)
 
     def _step_approach(self) -> ControlCommand:
@@ -1922,9 +2063,49 @@ class Stage2Controller:
                 return self._cmd()
             return self.last_cmd
 
+        switched = self.target is None or bbox_center_distance(self.target, d) > 180.0
         self.target = d
         self.target_bearing = self._bearing(d)
         self.last_seen_t = self.now
+        if switched:
+            self.first_approach_dirty_hits = 0
+        if need_green:
+            if not self._is_clean_target(d, True):
+                self.first_approach_dirty_hits += 1
+            elif int(d["y2"]) < 410:
+                self.first_approach_dirty_hits = max(0, self.first_approach_dirty_hits - 1)
+        if (
+            need_green
+            and int(d["y2"]) >= 390
+            and self.first_approach_dirty_hits >= 2
+            and self.relocate_count < 2
+        ):
+            # 靠近途中连续同屏看到绿块旁贴着黑块或第二块绿（即使临近车头最后几帧黑块漏检也不盲铲）
+            alt = next(
+                (
+                    cand
+                    for cand in sorted(
+                        (c for c in self.dets if int(c["cid"]) == CID_ORDINARY and c is not d),
+                        key=lambda c: int(c["y2"]) - 0.35 * abs(_cx(c) - 640.0),
+                        reverse=True,
+                    )
+                    if 60.0 <= _cx(cand) <= 1220.0
+                    and not _in_any_zone(cand, self.dets)
+                    and not _near_blue_corridor(cand, self.dets)
+                    and not self._is_avoided(cand)
+                    and self._is_clean_target(cand, True)
+                ),
+                None,
+            )
+            if alt is not None:
+                d = self.target = alt
+                self.target_bearing = self._bearing(d)
+                self.first_approach_dirty_hits = 0
+            else:
+                self._note_target_loss(self.target_bearing)
+                self._note_target_loss(self.target_bearing)
+                self.tangle_ram_ready = True
+                return self._rescan("first_target_not_clean")
         err = _cx(d) - 640.0
         if _hazard_blocks_approach(d, self.dets, turning_in_place=abs(err) > 220.0):
             return self._start_recover("approach_blue_ahead", turn_away=True)
@@ -1958,6 +2139,7 @@ class Stage2Controller:
             self.grab_ready_t = self.now
             self.heading = wrap_yaw_deg(self.yaw + LEFT_BIAS_DEG)
             self.grab_invalid_hits = 0
+            self.first_push_bad_hits = 0
             self.last_frame_t = -1.0
             return self._enter("GRAB", "PUSH", "cam_settled", 1.25, pwm=PUSH_PWM, yaw=self.heading)
 
@@ -1992,6 +2174,17 @@ class Stage2Controller:
             return self._start_recover("blue_after_close" if closed else "blue_in_box")
 
         need_green = self.delivered_ordinary < 1
+        if need_green:
+            if closed:
+                # 首绿合框检查：任一帧看到异色物块（含小黑块）或 >=2 块绿，一票否决立即放下，绝不被后续漏检帧覆盖
+                if _has_non_green_in_first_guard(self.dets, closed=True) or count_first_greens_in_guard(self.dets) >= 2:
+                    return self._start_recover("illegal_load")
+            else:
+                # 首绿开框推入：灰框尚未合拢阴影最小，一旦扫掠区内看到黑/橙/蓝异色块立即累计或拦截合框
+                if _has_non_green_in_first_guard(self.dets, closed=False):
+                    self.first_push_bad_hits += 1
+                    if self.first_push_bad_hits >= 2:
+                        return self._start_recover("illegal_load")
         cargo = legal_load(inside, need_green)
         if inside and cargo is None:
             self.grab_invalid_hits += 1
@@ -2036,8 +2229,17 @@ class Stage2Controller:
                 return self._cmd(pwm=min(10400, PUSH_PWM + self.grab_boost_pwm), yaw=cmd_yaw)
 
             # Legal block(s) reached open pocket -> close to 92 deg and verify!
+            if need_green and (
+                self.first_push_bad_hits > 0 or count_first_greens_in_guard(self.dets) >= 2
+            ):
+                return self._start_recover("illegal_load")
             self.grab_prev_cargo = None
             self.grab_invalid_hits = 0
+            self.first_push_bad_hits = 0
+            self.first_check_hits = 0
+            self.first_check_strict = need_green
+            self.first_detoured_once = False
+            self.first_blind_suspect = False
             self.deliver_retries = 0
             self.deliver_detours = 0
             self.repush_count = 0
@@ -2049,7 +2251,19 @@ class Stage2Controller:
             return self._enter("GRAB", "CHECK", "item_in_box", 1.10)
 
         # GRAB:CHECK (plow closed at 88 deg, require 2 consecutive fresh frames with same legal cargo)
-        if cargo is not None and cargo == self.grab_prev_cargo:
+        if cargo == CID_ORDINARY:
+            self.first_check_hits += 1
+        else:
+            self.first_check_hits = 0
+        strict_ok = (
+            not (need_green and self.first_check_strict)
+            or (
+                self.first_check_hits >= FIRST_CHECK_FRAMES
+                and self.frame_t >= min_frame_t + FIRST_CHECK_S
+            )
+        )
+        if cargo is not None and cargo == self.grab_prev_cargo and strict_ok:
+            self.first_check_strict = False
             self.illegal_streak = 0
             self.carry_t = self.now
             self.carrying_cid = cargo
@@ -2192,6 +2406,11 @@ class Stage2Controller:
             if any(in_closed_box(d) for d in self.dets if int(d["cid"]) == CID_HAZARD):
                 return self._start_recover("blue_after_close")
             return self._handle_deliver_retry("hazard_beside", detour=True)
+        if self.delivered_ordinary < 1 and (
+            _has_non_green_in_first_guard(self.dets, closed=True)
+            or count_first_greens_in_guard(self.dets) >= 2
+        ):
+            return self._start_recover("illegal_load")
         box_dets = drop_duplicates([
             d for d in self.dets
             if int(d["cid"]) in ITEM_CIDS and in_closed_box(d)
@@ -2254,7 +2473,9 @@ class Stage2Controller:
             )
         return self._start_deliver(reason)
 
-    def _handle_deliver_retry(self, reason: str, *, detour: bool = False) -> ControlCommand:
+    def _handle_deliver_retry(
+        self, reason: str, *, detour: bool = False, blocker: dict | None = None
+    ) -> ControlCommand:
         """Retry delivery or detour; if retries exhausted, ALWAYS recover via RECOVER (never STOPPED)."""
         if detour:
             self.deliver_detours += 1
@@ -2267,9 +2488,12 @@ class Stage2Controller:
             return self._start_recover(f"deliver_exhausted_{reason}", turn_away=True)
         phase, back_s = ("DETOUR_BACK", 0.40) if detour else ("RETRY_BACK", 0.55)
         if detour:
-            blocker = max(
-                (d for d in self.dets if int(d["cid"]) == CID_HAZARD), key=lambda d: int(d["y2"]), default=None
-            )
+            if blocker is None:
+                blocker = max(
+                    (d for d in self.dets if int(d["cid"]) == CID_HAZARD),
+                    key=lambda d: int(d["y2"]),
+                    default=None,
+                )
             self.detour_sign = 1.0 if blocker is None or _cx(blocker) >= 640.0 else -1.0
         return self._start_back_off(phase, reason, back_s)
 
@@ -2549,6 +2773,7 @@ class Stage2Controller:
         if self.phase == "DETOUR_BACK":
             if not self.expired:
                 return self._back_off_cmd()
+            self.first_detoured_once = True
             self.heading = wrap_yaw_deg(self.yaw + 45.0 * self.detour_sign)
             return self._enter("DELIVER", "DETOUR_TURN", "detour_turn", 1.0, yaw=self.heading, turn=True)
 
@@ -2696,16 +2921,46 @@ class Stage2Controller:
             ):
                 return self._start_load_check("hazard_side_check")
 
-            # 框前顶着送另一个舱的物块：再往前会把它推进错舱（扣 10 分），先绕开；每趟只绕一次
-            if (
-                zones and not self.revisiting and self.deliver_detours == 0
-                and FRAME_TIP_M < self._rim_distance(best) <= 0.85 and self._wrong_item_ahead(best)
-            ):
+            # 框前顶着送另一个舱的物块（首趟顶着任何物块都会多送判负）：先落框倒车脱开再绕行
+            first = self.delivered_ordinary < 1
+            blocker_ahead = (
+                self._find_wrong_blocker_ahead(best)
+                if not self.revisiting and (first or zones)
+                else None
+            )
+            if first and blocker_ahead is not None:
+                self.first_blind_suspect = True
+            can_detour_wrong = self.deliver_detours == 0 or (first and self.first_detoured_once)
+            rim_ok_for_wrong = (
+                not self._frame_over_rim()
+                if first
+                else (zones and FRAME_TIP_M < self._rim_distance(best) <= 0.85)
+            )
+            if blocker_ahead is not None and can_detour_wrong and rim_ok_for_wrong:
                 self.mixed_hits += 1
-                if self.mixed_hits >= 3:
-                    return self._handle_deliver_retry("wrong_item_ahead", detour=True)
+                need_hits = 2 if (first and best is not None and self._rim_distance(best) <= 0.55) else 3
+                if self.mixed_hits >= need_hits:
+                    self.first_blind_suspect = False
+                    if first and self.deliver_detours >= FIRST_MAX_DETOURS:
+                        return self._start_recover("first_path_blocked", turn_away=True)
+                    return self._handle_deliver_retry(
+                        "wrong_item_ahead", detour=True, blocker=blocker_ahead
+                    )
             else:
                 self.mixed_hits = 0
+
+            # 首趟曾见挡路物块贴近车头却未绕行、现已消失在盲区：上坡前在 0.58~0.88m 安全距离低头核实一次
+            if (
+                first
+                and self.first_blind_suspect
+                and blocker_ahead is None
+                and zones
+                and not self.revisiting
+                and not self.door_checked
+                and 0.58 <= self._rim_distance(best) <= 0.88
+            ):
+                self.first_blind_suspect = False
+                return self._start_load_check("first_blind_check")
 
             # Active zone-aim turn if currently turning toward an off-center safe zone
             if self.zone_aim_yaw is not None:
@@ -2838,6 +3093,20 @@ class Stage2Controller:
                 self.deliver_hazard_hits = 0
             if self.deliver_hazard_hits >= 2:
                 return self._handle_deliver_retry("hazard_on_ramp", detour=True)
+
+            # 首趟推坡前半程（框尚未推过紫边）若门口突然露出另一块绿/黑/橙挡在正前，立刻退回绝不硬顶双块进舱
+            if self.delivered_ordinary < 1 and not self.revisiting and self.rim_left_m > 0.28:
+                ramp_blocker = self._find_wrong_blocker_ahead(ramp_zone)
+                if ramp_blocker is not None:
+                    self.mixed_hits += 1
+                    if self.mixed_hits >= 2:
+                        if self.deliver_detours >= FIRST_MAX_DETOURS:
+                            return self._start_recover("first_path_blocked", turn_away=True)
+                        return self._handle_deliver_retry(
+                            "wrong_item_ahead", detour=True, blocker=ramp_blocker
+                        )
+                else:
+                    self.mixed_hits = 0
 
             saw_vis = self._update_rim_distance()
             if not self.expired and saw_vis and self.rim_left_m > self._push_stop_m() + 0.04:
@@ -3031,9 +3300,14 @@ class Stage2Controller:
                 return self._enter("DELIVER", "VERIFY", "prop_unstuck_verify", VERIFY_HOLD_S)
             if self.tangle_ram_ready and self.illegal_streak < ILLEGAL_BEFORE_MOVE:
                 return self._rescan("illegal_ram_ready")
-            if not self.recover_turn_away and not self.opponent_ahead:
-                goal = choose_target(self.dets, self.delivered_ordinary < 1, skip=self._is_avoided)
-                if goal is not None and self._is_clean_target(goal, self.delivered_ordinary < 1):
+            need_green = self.delivered_ordinary < 1
+            repeat_illegal = need_green and self.illegal_streak >= ILLEGAL_BEFORE_MOVE
+            if repeat_illegal:
+                self._note_target_loss(self.target_bearing)
+                self._note_target_loss(self.target_bearing)
+            if not self.recover_turn_away and not self.opponent_ahead and not repeat_illegal:
+                goal = choose_target(self.dets, need_green, skip=self._is_avoided)
+                if goal is not None and self._is_clean_target(goal, need_green):
                     return self._start_approach(goal)
             delta = 55.0 * self.recover_turn_sign
             self.recover_turn_sign = -self.recover_turn_sign
