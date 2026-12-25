@@ -210,7 +210,7 @@ pre{background:#0b0f16;border:1px solid #222d3d;border-radius:6px;padding:8px;ma
       <button onclick="setCalib(true,null,63)">U8 全开 63°</button>
       <button onclick="setCalib(true,null,75)">U8 预抬 75°</button>
       <button onclick="setCalib(true,null,84)">U8 巡航 84°</button>
-      <button onclick="setCalib(true,null,92)">U8 合框 92°</button>
+      <button onclick="setCalib(true,null,88)">U8 合框 88°</button>
     </div>
     <div class="row">
       <label>U7:</label><input id="sU7" type="range" min="40" max="175" value="105" oninput="vU7.textContent=this.value" onchange="setCalib(true,+this.value,null)"><span id="vU7">105</span>°

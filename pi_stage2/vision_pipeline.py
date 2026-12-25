@@ -84,6 +84,7 @@ RIM_HIDE_FRAC = 0.111          # 围栏高 20mm、相机高约 0.2m：围栏顶�
 RIM_CLEAR_M = 0.005
 CONFIRM_MAX_M = 0.75           # 离前沿更远时，几个像素的误差就有 2cm 以上，分不清是否压在围栏或隔板上
 ZONE_SURE_FULL_M = 0.58        # 实车框折算的前沿长度：半舱 0.40~0.53m，完整 0.64~0.80m
+ZONE_SURE_CLIPPED_M = 0.38     # 单半舱仅 0.33m 宽：单侧被画面截断但可见跨度已超此值时，必为完整安全区而非半舱
 HALF_MIN_SPAN_M = 0.28         # 前沿比这更短的只是碎片，连半个舱（0.33m）都不到，不用来确认入舱
 BLACK_MAX_WIDTH_RATIO = 3.0    # 黑块宽度与单块宽度之比：实车真黑块 <=1.4，场外背景误检 >=5.7
 
@@ -313,7 +314,14 @@ def safe_zone_bay_bounds(
     div_x = 0.5 * (x1 + x2)
     if div_xy is not None and len(div_xy) >= 1:
         cand = float(div_xy[0])
-        if _is_valid_div_x(x1, x2, cand):
+        w = x2 - x1
+        clipped_side = (x1 <= 8.0) != (x2 >= 1272.0)
+        valid_div = (
+            (x1 + 0.12 * w <= cand <= x2 - 0.12 * w and 8.0 < cand < 1272.0)
+            if clipped_side and w > 1.0
+            else _is_valid_div_x(x1, x2, cand)
+        )
+        if valid_div:
             div_x = cand
             used_fallback = False
     if int(carrying_cid) == CID_CASUALTY:
@@ -375,8 +383,12 @@ def half_zone_sides(
     if line.span >= ZONE_SURE_FULL_M:
         return {"full": line.left if not cut_left else shift(line.right, ZONE_WIDTH_M)}
     if cut_right:
+        if line.span >= ZONE_SURE_CLIPPED_M:
+            return {"full": line.left}
         return {"full": line.left, "right": shift(line.left, half_w)}
     if cut_left:
+        if line.span >= ZONE_SURE_CLIPPED_M:
+            return {"full": shift(line.right, ZONE_WIDTH_M)}
         return {"full": shift(line.right, ZONE_WIDTH_M), "left": shift(line.right, half_w)}
     return {"left": line.left, "right": shift(line.right, ZONE_WIDTH_M)}
 
@@ -496,17 +508,22 @@ class ZoneFrontLine:
     sin_t: float
     cos_t: float
     span: float          # 左右端点之间沿前沿的长度
+    div: tuple[float, float] | None = None   # 实测中隔板在前沿上的地面坐标（距左外角 0.5 * ZONE_WIDTH_M）
 
     def depth(self, pt: tuple[float, float]) -> float:
         """越过前沿的深度，负值表示还在紫边外。"""
         return (pt[0] - self.near[0]) * self.cos_t + (pt[1] - self.near[1]) * self.sin_t
 
     def from_left(self, pt: tuple[float, float]) -> float | None:
-        """沿前沿到安全区左外角的距离；两端都看不到、或两端间距明显不足一个安全区时返回 None。"""
+        """沿前沿到安全区左外角的距离；两端与中隔板都不可靠、或完整两端间距不足时返回 None。"""
         if self.left_true and self.right_true and self.span < ZONE_WIDTH_M - 0.08:
             return None
-        for end, true, base in ((self.left, self.left_true, 0.0), (self.right, self.right_true, ZONE_WIDTH_M)):
-            if true:
+        for end, true, base in (
+            (self.left, self.left_true, 0.0),
+            (self.right, self.right_true, ZONE_WIDTH_M),
+            (self.div, self.div is not None, 0.5 * ZONE_WIDTH_M),
+        ):
+            if true and end is not None:
                 return base - (pt[0] - end[0]) * self.sin_t + (pt[1] - end[1]) * self.cos_t
         return None
 
@@ -538,11 +555,14 @@ def zone_front_line(zone: Mapping[str, Any], off_axis_deg: float, *, frame_w: in
 
     left = near if from_back and sin_t < 0.0 else at(tan1)
     right = near if from_back and sin_t > 0.0 else at(tan2)
+    _, _, div_x, used_fb = safe_zone_bay_bounds(zone, CID_ORDINARY)
+    div_pt = at((div_x - 0.5 * frame_w) / FOCAL_PX) if not used_fb and 8.0 < div_x < float(frame_w - 8) else None
     return ZoneFrontLine(
         near, left, right,
         left_true=vx1 > 4.0 and half != "right",
         right_true=vx2 < float(frame_w - 4) and half != "left",
         sin_t=sin_t, cos_t=cos_t, span=math.hypot(right[0] - left[0], right[1] - left[1]),
+        div=div_pt,
     )
 
 
@@ -574,37 +594,52 @@ def item_in_target_bay(
     if not zones:
         return False
     z = max(zones, key=lambda d: int(d["x2"]) - int(d["x1"]))
-    if int(z["y2"]) >= 715:
+    x1, y1, x2, y2 = float(z["x1"]), float(z["y1"]), float(z["x2"]), float(z["y2"])
+    w, h = x2 - x1, y2 - y1
+    if w < 120.0 or h < 45.0 or y1 >= 640.0:
         return False
+
+    line = zone_front_line(z, off_axis_deg, frame_w=frame_w)
+    cut_left, cut_right = x1 <= 4.0, x2 >= float(frame_w - 4)
+    clipped_full = (cut_left != cut_right) and line.span >= ZONE_SURE_CLIPPED_M
+
     if z.get("half_sure") is False or (
-        z.get("half") is not None
-        and zone_front_line(z, off_axis_deg, frame_w=frame_w).span < HALF_MIN_SPAN_M
+        z.get("half") is not None and line.span < HALF_MIN_SPAN_M
     ):
         return False
     if (
         z.get("half") is None
         and not z.get("full_sure")
-        and zone_front_line(z, off_axis_deg, frame_w=frame_w).span < ZONE_SURE_FULL_M
+        and not clipped_full
+        and line.span < ZONE_SURE_FULL_M
     ):
         return False    # 只看到一部分又分不清是哪一部分，不能确认
 
-    x1, y1, x2, y2 = float(z["x1"]), float(z["y1"]), float(z["x2"]), float(z["y2"])
-    w, h = x2 - x1, y2 - y1
-    if w < 120.0 or h < 45.0:
-        return False
-
     bay_left, bay_right, _, used_fallback = safe_zone_bay_bounds(z, carrying_cid)
+    casualty = int(carrying_cid) == CID_CASUALTY
+    target_outer_unclipped = (not cut_right) if casualty else (not cut_left)
+    near_corner_unclipped = (not cut_left) if off_axis_deg < 0.0 else (not cut_right)
     if used_fallback:
-        # Geometric-center fallback requires an uncropped, properly proportioned safe zone.
-        if x1 <= 4.0 or x2 >= float(frame_w - 4) or w < 1.50 * h:
-            return False
+        # 无实测中隔板时：单侧截断确认必须满足近端三维基准角完整在画内（未贴侧边且 y2<680 未贴底）且斜视不超过 20°
+        valid_clipped_fb = (
+            clipped_full
+            and target_outer_unclipped
+            and near_corner_unclipped
+            and y2 < 680.0
+            and abs(off_axis_deg) <= 20.0
+        )
+        if not valid_clipped_fb:
+            if cut_left or cut_right or w < 1.50 * h:
+                return False
     else:
         div_xy = z.get("div_xy")
         if div_xy is not None and len(div_xy) >= 2:
             if not (y1 < float(div_xy[1]) < y2):
                 return False
 
-    if bay_left <= 4.0 or bay_right >= float(frame_w - 4):
+    if used_fallback and not clipped_full and (bay_left <= 4.0 or bay_right >= float(frame_w - 4)):
+        return False
+    if not used_fallback and line.div is None and (bay_left <= 4.0 or bay_right >= float(frame_w - 4)):
         return False
 
     if z.get("half") is not None:
@@ -615,7 +650,9 @@ def item_in_target_bay(
             return False
 
     def lateral_ok(d: Mapping[str, Any], margin_x: float) -> bool:
-        return bay_left + margin_x < float(d["x1"]) and float(d["x2"]) < bay_right - margin_x
+        left_ok = float(d["x1"]) > 16.0 if (bay_left <= 4.0 and line.div is not None) else (bay_left + margin_x < float(d["x1"]))
+        right_ok = float(d["x2"]) < float(frame_w - 16) if (bay_right >= float(frame_w - 4) and line.div is not None) else (float(d["x2"]) < bay_right - margin_x)
+        return left_ok and right_ok
 
     # 目标舱里有蓝块时一律不确认
     for d in dets:
@@ -624,22 +661,32 @@ def item_in_target_bay(
             if bay_left <= hx <= bay_right and y1 <= float(d["y2"]) <= y2:
                 return False
 
-    oblique = abs(off_axis_deg) >= OBLIQUE_CHECK_DEG
+    oblique = abs(off_axis_deg) >= OBLIQUE_CHECK_DEG or (used_fallback and clipped_full) or bay_left <= 4.0 or bay_right >= float(frame_w - 4)
     for d in dets:
         if int(d["cid"]) != int(carrying_cid) or float(d.get("score") or 0.0) < 0.38:
             continue
-        # 斜看时舱是斜的，外接矩形的左右边界不可靠，改用地面坐标判断左右
+        if float(d["x1"]) <= 12.0 or float(d["x2"]) >= float(frame_w - 12):
+            continue
+        if zone_rim_y_at(z, bbox_center(d)[0], off_axis_deg, frame_w=frame_w) >= 712.0:
+            continue
+        # 斜看或单侧截断时外接矩形比例不可靠，强制走地面米制坐标判断左右
         if not oblique and not lateral_ok(d, 0.05 * w):
             continue
         if y1 + 0.08 * h < float(d["y2"]) and _inside_bay_on_ground(
-            z, d, carrying_cid, off_axis_deg, frame_w=frame_w
+            z, d, carrying_cid, off_axis_deg, frame_w=frame_w, require_along=oblique
         ):
             return True
     return False
 
 
 def _inside_bay_on_ground(
-    zone: Mapping[str, Any], item: Mapping[str, Any], cid: int, off_axis_deg: float, *, frame_w: int = 1280
+    zone: Mapping[str, Any],
+    item: Mapping[str, Any],
+    cid: int,
+    off_axis_deg: float,
+    *,
+    frame_w: int = 1280,
+    require_along: bool = False,
 ) -> bool:
     """在地面坐标里复核物块是否真的越过围栏、落在目标舱内（只收紧，不放宽）。
 
@@ -658,7 +705,7 @@ def _inside_bay_on_ground(
         return False
     along = line.from_left(pt)
     if along is None:
-        return abs(off_axis_deg) < OBLIQUE_CHECK_DEG    # 正对时画面左右边界已足够判断
+        return not require_along and abs(off_axis_deg) < OBLIQUE_CHECK_DEG
     # 整块都要离开侧边围栏和中隔板
     if int(cid) == CID_CASUALTY:
         along = ZONE_WIDTH_M - along

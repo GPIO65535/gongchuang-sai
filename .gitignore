@@ -41,6 +41,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 /runs/
+/recordings/
 /tests/cubemx-*.txt
 /tests/board-migration.diff
 

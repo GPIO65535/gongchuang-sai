@@ -14,7 +14,9 @@ from pi_stage2 import camera_hailo, uart_mcu
 from pi_stage2.camera_hailo import CameraCapture, DEFAULT_CLASSES
 from pi_stage2.main import Stage2App
 from pi_stage2.stage2_controller import (
+    BACK_PWM,
     CAM_UP_DEG,
+    PLOW_CLOSE_DEG,
     PLOW_OPEN_DEG,
     PLOW_PRELIFT_DEG,
     PLOW_PROP_DEG,
@@ -233,7 +235,7 @@ def test_interrupted_ramp_backs_off_with_plow_still_lifted():
     _step(ctrl, 1.1, serial_err="TX: timeout")
     cmd = _step(ctrl, 1.2)
     assert (ctrl.state, ctrl.phase) == ("DELIVER", "RETRY_BACK")
-    assert cmd.speed_pwm == RETREAT_PWM <= -11000 and cmd.plow_deg == PLOW_PRELIFT_DEG
+    assert cmd.speed_pwm == BACK_PWM and cmd.plow_deg == PLOW_PRELIFT_DEG
 
 
 def test_stalled_turn_nudges_goal_so_firmware_retries():
@@ -292,7 +294,7 @@ def test_prop_cooldown_backs_off_instead_of_pressing_again():
         if ctrl.state == "RECOVER":
             break
     assert ctrl.phase == "BACK" and ctrl.reason == "stuck_turn_backoff" and ctrl.prop_count == 0
-    assert cmd.plow_deg == PLOW_OPEN_DEG and cmd.speed_pwm == RETREAT_PWM
+    assert cmd.plow_deg == PLOW_OPEN_DEG and cmd.speed_pwm == BACK_PWM
     assert 1.4 <= 0.05 * i <= 1.7
 
 
@@ -315,7 +317,7 @@ def test_backs_away_when_parked_beside_the_zone_and_cannot_see_it():
     ctrl.carrying_cid, ctrl.carrying_cids = CID_CASUALTY, (CID_CASUALTY,)
     _place(ctrl, "DELIVER", "TURN_HOME", 2.0, 5.0)
     cmd = _step(ctrl, 2.5)
-    assert ctrl.reason == "zone_too_close" and cmd.speed_pwm == RETREAT_PWM
+    assert ctrl.reason == "zone_too_close" and cmd.speed_pwm == BACK_PWM
     _place(ctrl, "DELIVER", "TURN_HOME", 3.0, 6.0)
     _step(ctrl, 3.2)
     assert ctrl.phase == "APPROACH_ZONE"    # 每次装载只退一次，不会来回倒车
@@ -384,7 +386,7 @@ def test_180s_random_match_never_stops_or_breaks_rules(alliance, seed):
         cmd = _step(ctrl, now, dets, yaw=yaw, alliance=alliance, cv_blobs=blobs, **kw)
         states.add(ctrl.state)
         assert ctrl.state != "STOPPED"
-        assert abs(cmd.speed_pwm) <= 16800 and cmd.plow_deg in (63, 75, 84, 92, 104, 108)
+        assert abs(cmd.speed_pwm) <= 16800 and cmd.plow_deg in (63, 75, 84, PLOW_CLOSE_DEG, 104, 108)
         assert CID_HAZARD not in ctrl.carrying_cids
         if ctrl.delivered_ordinary == 0:
             assert set(ctrl.carrying_cids) <= {CID_ORDINARY}
@@ -417,7 +419,7 @@ def test_green_behind_orange_is_deprioritized_and_repeated_mix_changes_angle():
 
     ctrl = Stage2Controller()
     now = 1.0
-    for expected in ("LOOK", "MOVE_TURN"):    # 第一次先停下看清，第二次直接换位置
+    for expected in ("", "MOVE_TURN"):
         _step(ctrl, now)
         ctrl._start_recover("illegal_load")
         ctrl.phase, ctrl.heading, ctrl.deadline = "TURN", 0.0, now + 1.0

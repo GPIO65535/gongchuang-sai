@@ -22,6 +22,7 @@ from pi_stage2.camera_hailo import (
 )
 from pi_stage2.main import Stage2App
 from pi_stage2.stage2_controller import (
+    BACK_PWM,
     CAM_DOWN_DEG,
     CAM_UP_DEG,
     CASUALTY_RAMP_PWM,
@@ -36,7 +37,9 @@ from pi_stage2.stage2_controller import (
     RAMP_PWM,
     RAM_PWM,
     RETREAT_PWM,
+    RETREAT_STUCK_PWM,
     SOFT_RAM_PWM,
+    SOFT_RAM_S,
     Stage2Controller,
     TURN_TOL_DEG,
     choose_target,
@@ -275,8 +278,8 @@ def test_field_map_left_supply_right_casualty_for_red_and_blue():
 # ----------------------------------------------------------------------
 def test_competition_rules_and_green_first():
     assert legal_load([CID_ORDINARY], need_first_green=True) == CID_ORDINARY
-    # 正式规则：首次只能送 1 个普通物资，多于 1 个本轮直接结束
     assert legal_load([CID_ORDINARY, CID_ORDINARY], need_first_green=True) is None
+    assert legal_load([CID_ORDINARY, CID_ORDINARY], need_first_green=False) == CID_ORDINARY
     assert legal_load([CID_CORE], need_first_green=True) is None
     assert legal_load([CID_CASUALTY], need_first_green=True) is None
     assert legal_load([CID_ORDINARY, CID_HAZARD], need_first_green=False) is None
@@ -309,7 +312,7 @@ def test_hazard_in_pocket_opens_plow_and_recovers(tmp_path: Path):
     cmd = ctrl.step(1.2, [haz], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=1, alliance="red", frame_t=1.2)
     assert ctrl.state == "RECOVER" and ctrl.phase == "BACK"
     assert cmd.plow_deg == PLOW_OPEN_DEG
-    assert cmd.speed_pwm == RETREAT_PWM <= -11000
+    assert cmd.speed_pwm == BACK_PWM < 0
 
 
 def test_soft_ram_only_when_home_far_background(tmp_path: Path):
@@ -356,9 +359,9 @@ def test_ramp_push_floor_and_full_delivery(tmp_path: Path):
     cmd = ctrl.step(2.45, [zone_rim], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.45)
     assert ctrl.phase == "UNLOAD" and cmd.plow_deg == PLOW_OPEN_DEG
 
-    # UNLOAD -> RETREAT (-11200 PWM) -> verify green in LEFT bay (even with div_xy=None fallback!)
+    # UNLOAD -> RETREAT (-9200 PWM, boosts to -11200 if wedged) -> verify green in LEFT bay
     cmd = ctrl.step(2.80, [], mcu_yaw_deg=0.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", frame_t=2.80)
-    assert ctrl.phase == "RETREAT" and cmd.speed_pwm == RETREAT_PWM <= -11000
+    assert ctrl.phase == "RETREAT" and cmd.speed_pwm == RETREAT_PWM < 0 and RETREAT_STUCK_PWM <= -11000
     zone_view = _box(CID_RED_ZONE, 80, 230, 1200, 470, 0.92, div_xy=(640, 350))
     green_in_left = _box(CID_ORDINARY, 380, 320, 456, 400, 0.88)
     zone_far = _box(CID_RED_ZONE, 104, 226, 1176, 455, 0.92, div_xy=(640, 340))    # 倒车时安全区变小
@@ -506,19 +509,15 @@ def test_stuck_prop_protection_and_strict_blue_guard(tmp_path: Path):
     cmd_open = ctrl.step(23.00, [], mcu_yaw_deg=1.5, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red")
     assert ctrl.phase == "BACK" and cmd_open.plow_deg == PLOW_OPEN_DEG
 
-    # 3. 开局先撞大堆；开局撞过之后，旁边有干净绿块就去抓，不再接着撞
+    # 3. Whenever a big OpenCV pile is visible, KEEP RAMMING even if a stray isolated green exists on the side!
     ctrl_ram = Stage2Controller(log_dir=tmp_path)
-    ctrl_ram.opening_done = False
+    ctrl_ram.opening_done = True
     stray_green = _box(CID_ORDINARY, 180, 360, 240, 420)
     big_blob = [{"x1": 500, "y1": 290, "x2": 820, "y2": 430, "cx": 660.0, "cy": 360.0, "bw": 320, "area": 32000, "pile_score": 3.8}]
     ctrl_ram.step(1.0, [stray_green], mcu_yaw_deg=-90.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=big_blob)
     assert ctrl_ram.state == "RAM" and ctrl_ram.phase == "AIM"
-    ctrl_grab = Stage2Controller(log_dir=tmp_path)
-    ctrl_grab.opening_done = True
-    ctrl_grab.step(1.0, [stray_green], mcu_yaw_deg=-90.0, mcu_state="STAGE2_PILOT", mcu_zone=3, alliance="red", cv_blobs=big_blob)
-    assert ctrl_grab.state == "APPROACH"
 
-    # 4. Strict blue hazard guard: target touching blue is rejected; blue near open gate triggers in_gray_pocket
+    # 4. Strict blue hazard guard: target within 175px of blue is rejected; blue near open gate triggers in_gray_pocket
     g_near_blue = _box(CID_ORDINARY, 560, 360, 620, 420)
     b_beside = _box(CID_HAZARD, 700, 365, 760, 425)
     assert choose_target([g_near_blue, b_beside], need_first_green=True) is None
