@@ -143,7 +143,9 @@ def test_retry_backs_off_with_the_plow_down_and_checks_the_load():
 def test_retry_keeps_the_plow_up_only_when_it_is_over_the_rim():
     ctrl = Stage2Controller()
     _deliver(ctrl, "APPROACH_ZONE", 1.0, 7.0)
-    ctrl.plow_prelifted, ctrl.last_zone_box, ctrl.now = True, _box(CID_RED_ZONE, 200, 300, 1100, 560), 1.0
+    # 灰框尖离相机约 0.32m：紫边近到 0.34m 内、刚看到且车身正对，框才真的压在紫边上（16:50 日志后收紧）
+    ctrl.mcu_zone, ctrl.alliance, ctrl.now, ctrl.last_zone_seen_t = 3, "red", 1.0, 1.0
+    ctrl.plow_prelifted, ctrl.last_zone_box = True, _box(CID_RED_ZONE, 200, 300, 1100, 665)
     cmd = ctrl._handle_deliver_retry("ramp_recheck")
     assert cmd.speed_pwm == BACK_PWM and cmd.plow_deg == PLOW_PRELIFT_DEG
 
