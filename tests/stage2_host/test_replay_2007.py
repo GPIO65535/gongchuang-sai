@@ -201,6 +201,7 @@ def test_hazard_seen_on_the_way_forces_a_side_check_before_the_ramp():
 def test_wrong_item_ahead_is_bypassed_once():
     """24.3s：送绿块时框前还顶着一个橙块，会被推进物资舱。"""
     ctrl = Stage2Controller()
+    ctrl.delivered_ordinary = 1      # 首趟的规则更严（见 test_first_green_single.py），这里检验首绿之后
     _deliver(ctrl, "APPROACH_ZONE", 1.0, 7.0)
     zone = dict(_box(CID_RED_ZONE, 380, 215, 1180, 370), div_xy=(780, 290))
     orange = _box(CID_CASUALTY, 560, 340, 740, 440)

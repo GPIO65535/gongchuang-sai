@@ -94,6 +94,13 @@ RAM_GAP_S = 5.5               # 中场两次小团块撞散之间的最短间隔
 ITEM_MEM_S = 12.0             # 轻量级目标记忆时长，减少原地空扫
 ITEM_MEM_MAX_M = 1.80
 DUP_SCORE = 0.50              # 低头同一物块两面双框去重门限
+# 首趟只能送 1 块绿，多带即本轮结束。录像核对：合框低头画面里一块绿宽约 400px，常被检成两个各约 228px、
+# 相距 140~170px 的框，合起来仍是一块的大小；真正的两块合起来会超出，按这个大小计数，避免把单块误当成两块。
+ONE_CUBE_PX = 430.0           # 一块绿在合框低头画面里的最大宽、高
+ONE_CUBE_OVERLAP = 0.15       # 同一块的两个框在横、纵向至少重叠这么多（占较小框）
+FIRST_LOOK_S = 0.25           # 首绿合框后多看这么久再走，第二块漏检几帧也能看到
+FIRST_AHEAD_Y2 = 620          # 首趟高位画面：底边高于此处的物块在灰框前方，低于此处的是手中的货
+FIRST_AHEAD_DETOURS = 2       # 首趟前方顶着别的物块时，最多绕开几次
 HOME_YAW_CLAMP_DEG = 28.0     # Reject corner departure zones (+-38..50 deg off nominal axis)
 
 BLUE_SAFE_PX = 60             # High-cam lateral buffer around blue hazards along approach corridor
@@ -495,6 +502,31 @@ def drop_duplicates(items: list[dict]) -> list[dict]:
     return out
 
 
+def count_greens_in_box(dets: list[dict]) -> int:
+    """合框低头画面里框内（含紧贴框边）有几块绿：几个框合起来不超过一块的大小才算同一块。"""
+    groups: list[list[float]] = []
+    for d in sorted(dets, key=lambda o: float(o["x1"])):
+        if int(d["cid"]) != CID_ORDINARY:
+            continue
+        cx, cy = bbox_center(d)
+        if not in_closed_box(d) and not (200.0 <= cx <= 1110.0 and cy >= 140.0 and int(d["y2"]) >= 240):
+            continue
+        x1, y1, x2, y2 = (float(d[k]) for k in ("x1", "y1", "x2", "y2"))
+        for g in groups:
+            ox, oy = min(x2, g[2]) - max(x1, g[0]), min(y2, g[3]) - max(y1, g[1])
+            union = [min(x1, g[0]), min(y1, g[1]), max(x2, g[2]), max(y2, g[3])]
+            if (
+                ox >= ONE_CUBE_OVERLAP * min(x2 - x1, g[2] - g[0])
+                and oy >= ONE_CUBE_OVERLAP * min(y2 - y1, g[3] - g[1])
+                and max(union[2] - union[0], union[3] - union[1]) <= ONE_CUBE_PX
+            ):
+                g[:] = union
+                break
+        else:
+            groups.append([x1, y1, x2, y2])
+    return len(groups)
+
+
 def detect_ram_cluster(cv_blobs: list[dict]) -> tuple[float, int] | None:
     """返回最大的 OpenCV 大堆 (cx, y2)；只看连通区域，不看 YOLO 框数，开局也一样。"""
     top = max(cv_blobs, key=lambda b: (float(b.get("pile_score", 0.0)), int(b["area"])), default=None)
@@ -646,6 +678,7 @@ class Stage2Controller:
         self.carry_t = -1e9
         self.grab_prev_cargo: int | None = None
         self.grab_invalid_hits = 0
+        self.first_mixed_hits = 0        # 首绿合框检查中看到别的颜色的帧数
         self._grab_push_t0 = -1.0
         self.grab_boost_pwm = 0
         self._grab_ref: tuple[float, int, int] | None = None
@@ -1413,14 +1446,16 @@ class Stage2Controller:
         return False
 
     def _wrong_item_ahead(self, zone: dict) -> bool:
-        """灰框前方、安全区前沿之外，是否有应该送进另一个舱的物块。"""
+        """灰框前方、安全区前沿之外，是否有应该送进另一个舱的物块；首趟只能送 1 块，任何物块都算。"""
         line = zone_front_line(zone, self._off_axis_deg(self.yaw))
         casualty = self.carrying_cid == CID_CASUALTY
+        first = self.delivered_ordinary < 1
         for d in self.dets:
             if int(d["cid"]) not in ITEM_CIDS or int(d["cid"]) == CID_HAZARD:
                 continue    # 蓝块由 _hazard_blocks_delivery 更严格地处理
             pt = ground_point(_cx(d), float(d["y2"]))
-            if (int(d["cid"]) == CID_CASUALTY) != casualty and abs(pt[1]) <= FRONT_HALF_M and line.depth(pt) < 0.0:
+            wrong = (int(d["cid"]) == CID_CASUALTY) != casualty or (first and int(d["y2"]) < FIRST_AHEAD_Y2)
+            if wrong and abs(pt[1]) <= FRONT_HALF_M and line.depth(pt) < 0.0:
                 return True
         return False
 
@@ -1992,6 +2027,11 @@ class Stage2Controller:
             return self._start_recover("blue_after_close" if closed else "blue_in_box")
 
         need_green = self.delivered_ordinary < 1
+        if closed and need_green:
+            # 首趟：任何一帧看到两块绿、或累计两帧看到别的颜色，就放下重抓，不能被后面漏检的帧盖掉
+            self.first_mixed_hits += any(c != CID_ORDINARY for c in inside)
+            if count_greens_in_box(self.dets) >= 2 or self.first_mixed_hits >= 2:
+                return self._start_recover("illegal_load")
         cargo = legal_load(inside, need_green)
         if inside and cargo is None:
             self.grab_invalid_hits += 1
@@ -2038,6 +2078,7 @@ class Stage2Controller:
             # Legal block(s) reached open pocket -> close to 92 deg and verify!
             self.grab_prev_cargo = None
             self.grab_invalid_hits = 0
+            self.first_mixed_hits = 0
             self.deliver_retries = 0
             self.deliver_detours = 0
             self.repush_count = 0
@@ -2049,7 +2090,8 @@ class Stage2Controller:
             return self._enter("GRAB", "CHECK", "item_in_box", 1.10)
 
         # GRAB:CHECK (plow closed at 88 deg, require 2 consecutive fresh frames with same legal cargo)
-        if cargo is not None and cargo == self.grab_prev_cargo:
+        looked = not need_green or self.frame_t >= min_frame_t + FIRST_LOOK_S
+        if cargo is not None and cargo == self.grab_prev_cargo and looked:
             self.illegal_streak = 0
             self.carry_t = self.now
             self.carrying_cid = cargo
@@ -2192,6 +2234,8 @@ class Stage2Controller:
             if any(in_closed_box(d) for d in self.dets if int(d["cid"]) == CID_HAZARD):
                 return self._start_recover("blue_after_close")
             return self._handle_deliver_retry("hazard_beside", detour=True)
+        if self.delivered_ordinary < 1 and count_greens_in_box(self.dets) >= 2:
+            return self._start_recover("illegal_load")    # 首趟途中复查看到两块，不能再送
         box_dets = drop_duplicates([
             d for d in self.dets
             if int(d["cid"]) in ITEM_CIDS and in_closed_box(d)
@@ -2696,13 +2740,17 @@ class Stage2Controller:
             ):
                 return self._start_load_check("hazard_side_check")
 
-            # 框前顶着送另一个舱的物块：再往前会把它推进错舱（扣 10 分），先绕开；每趟只绕一次
+            # 框前顶着送另一个舱的物块：再往前会把它推进错舱（扣 10 分），先绕开；每趟只绕一次，
+            # 首趟顶着任何物块进区都是多送：允许多绕一次，还绕不开就放下重抓
+            first = self.delivered_ordinary < 1
             if (
-                zones and not self.revisiting and self.deliver_detours == 0
+                zones and not self.revisiting and (first or self.deliver_detours == 0)
                 and FRAME_TIP_M < self._rim_distance(best) <= 0.85 and self._wrong_item_ahead(best)
             ):
                 self.mixed_hits += 1
                 if self.mixed_hits >= 3:
+                    if first and self.deliver_detours >= FIRST_AHEAD_DETOURS:
+                        return self._start_recover("first_path_blocked")
                     return self._handle_deliver_retry("wrong_item_ahead", detour=True)
             else:
                 self.mixed_hits = 0

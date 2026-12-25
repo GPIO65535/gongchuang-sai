@@ -349,6 +349,7 @@ def test_black_in_bay_does_not_count_as_green():
 
 def test_frames_during_camera_move_are_ignored():
     ctrl = Stage2Controller()
+    ctrl.delivered_ordinary = 1      # 首趟合框后要多看 0.25s，这里只检验镜头换位
     ctrl.carrying_cid, ctrl.carrying_cids = CID_ORDINARY, (CID_ORDINARY,)
     ctrl.grab_prev_cargo = CID_ORDINARY
     _place(ctrl, "GRAB", "CHECK", 1.0, 2.1)
