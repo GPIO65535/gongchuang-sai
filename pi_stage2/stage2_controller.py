@@ -94,6 +94,13 @@ RAM_GAP_S = 5.5               # 中场两次小团块撞散之间的最短间隔
 ITEM_MEM_S = 12.0             # 轻量级目标记忆时长，减少原地空扫
 ITEM_MEM_MAX_M = 1.80
 DUP_SCORE = 0.50              # 低头同一物块两面双框去重门限
+# 首趟只能送 1 块绿，多带即本轮结束；而低头画面分不清“一块的两个面”和“并排两块”（中心距都约 0.6~0.77 倍框宽）。
+# 误拒只是放下重抓，漏判直接违规，所以首绿阶段只有几乎重合的两个框才算同一块。
+STRICT_DUP_DIST = 0.35        # 中心距与较大框宽之比
+STRICT_DUP_OVERLAP = 0.65     # 横向重叠与较小框宽之比
+STRICT_DUP_Y2_PX = 25.0
+FIRST_SCOOP_M = 0.24          # 首绿：目标后方这么远以内的物块会被一起铲进来
+FIRST_SCOOP_HALF_M = 0.17     # 首绿：铲入范围的半宽（FRONT_HALF_M 加半块物块）
 HOME_YAW_CLAMP_DEG = 28.0     # Reject corner departure zones (+-38..50 deg off nominal axis)
 
 BLUE_SAFE_PX = 60             # High-cam lateral buffer around blue hazards along approach corridor
@@ -467,8 +474,11 @@ def legal_load(cids: list[int], need_first_green: bool, *, max_items: int = 2) -
     return min(cid_set)
 
 
-def drop_duplicates(items: list[dict]) -> list[dict]:
-    """去掉低头画面里同一物块左右两面检出的重复框，同时保留真正并排的两块独立物块。"""
+def drop_duplicates(items: list[dict], *, strict: bool = False) -> list[dict]:
+    """去掉低头画面里同一物块左右两面检出的重复框，同时保留真正并排的两块独立物块。
+
+    strict 用于首绿阶段：有歧义时一律当成两块，只合并几乎重合的框。
+    """
     out: list[dict] = []
     for d in sorted(items, key=lambda x: -float(x.get("score") or 1.0)):
         dw = float(d["x2"]) - float(d["x1"])
@@ -477,10 +487,19 @@ def drop_duplicates(items: list[dict]) -> list[dict]:
             if int(o["cid"]) != int(d["cid"]):
                 continue
             ow = float(o["x2"]) - float(o["x1"])
+            overlap_x = min(float(o["x2"]), float(d["x2"])) - max(float(o["x1"]), float(d["x1"]))
+            if strict:
+                dup = (
+                    bbox_center_distance(o, d) <= STRICT_DUP_DIST * max(ow, dw)
+                    and overlap_x >= STRICT_DUP_OVERLAP * min(ow, dw)
+                    and abs(float(o["y2"]) - float(d["y2"])) <= STRICT_DUP_Y2_PX
+                )
+                if dup:
+                    break
+                continue
             if float(d.get("score") or 1.0) < DUP_SCORE and bbox_center_distance(o, d) < 0.8 * max(ow, dw):
                 dup = True
                 break
-            overlap_x = min(float(o["x2"]), float(d["x2"])) - max(float(o["x1"]), float(d["x1"]))
             union_w = max(float(o["x2"]), float(d["x2"])) - min(float(o["x1"]), float(d["x1"]))
             if (
                 max(ow, dw) <= 275.0
@@ -744,6 +763,7 @@ class Stage2Controller:
         # 搜索防空转
         self.fruitless_sweeps = 0
         self.relocate_count = 0
+        self.relocated_t = -1.0          # 最近一次开始换位置的时刻
         self.relocate_forced = False
         self.illegal_streak = 0
         self.target_bearing = 0.0
@@ -1349,7 +1369,10 @@ class Stage2Controller:
                 m for m in self.item_mem
                 if not (int(m["cid"]) == cid and math.hypot(m["x"] - wx, m["y"] - wy) <= 0.22)
             ]
-            self.item_mem.append({"cid": cid, "x": wx, "y": wy, "t": self.now, "recalled": False})
+            crowded = self.delivered_ordinary < 1 and cid == CID_ORDINARY and not self._is_clean_target(d, True)
+            self.item_mem.append(
+                {"cid": cid, "x": wx, "y": wy, "t": self.now, "recalled": False, "crowded": crowded}
+            )
         # 清理已经落入己方安全区世界坐标内的旧记忆点
         hr = self.home_rim_world
         if hr is not None and (self.now - hr[3]) <= 18.0 and (self.odo_path - hr[4]) <= 4.0:
@@ -1371,6 +1394,8 @@ class Stage2Controller:
         for m in self.item_mem:
             if int(m["cid"]) not in allowed or m["recalled"]:
                 continue
+            if need_green and m.get("crowded") and m["t"] >= self.relocated_t:
+                continue    # 首绿不抓挤着的绿块，换过位置之前回头再看也是一样
             if self.delivered_ordinary >= 1 and self.now < self.bay_blocked.get(
                 int(m["cid"]) == CID_CASUALTY, -1e9
             ):
@@ -1585,8 +1610,10 @@ class Stage2Controller:
             self.last_small_ram_t = self.now
         self.tangle_ram_ready = False
 
-    def _is_isolated_single(self, target: dict) -> bool:
+    def _is_isolated_single(self, target: dict, need_green: bool = False) -> bool:
+        """周围没有挤在一起的物块；首绿阶段还要求灰框铲入范围内没有任何别的物块。"""
         tpt = ground_point(_cx(target), float(target["y2"]))
+        slope = tpt[1] / max(0.15, tpt[0])
         for o in self.dets:
             if o is target or int(o["cid"]) not in ITEM_CIDS:
                 continue
@@ -1594,15 +1621,20 @@ class Stage2Controller:
             thr = TOUCH_BLUE_M if int(o["cid"]) == CID_HAZARD else TOUCH_M
             if math.hypot(tpt[0] - opt[0], tpt[1] - opt[1]) <= thr:
                 return False
+            if (
+                need_green
+                and 0.0 <= opt[0] - tpt[0] <= FIRST_SCOOP_M
+                and abs(opt[1] - slope * opt[0]) <= FIRST_SCOOP_HALF_M
+            ):
+                return False
         return True
 
     def _is_clean_target(self, target: dict, need_green: bool) -> bool:
         """是否是可以放心直接单抓的干净独立目标（周围不挤、通道里没有混装异类块）。"""
-        if not self._is_isolated_single(target):
+        if not self._is_isolated_single(target, need_green):
             return False
-        mates = (CID_ORDINARY,) if need_green else (CID_ORDINARY, CID_CORE)
-        if int(target["cid"]) == CID_CASUALTY:
-            mates = ()
+        # 首趟和伤员都只能单块，路上有任何别的物块都不行
+        mates = () if need_green or int(target["cid"]) == CID_CASUALTY else (CID_ORDINARY, CID_CORE)
         return not any(
             o is not target
             and int(o["cid"]) in (CID_ORDINARY, CID_CORE, CID_CASUALTY)
@@ -1610,6 +1642,20 @@ class Stage2Controller:
             and obstacle_intersects_corridor(target, o, target_margin_px=30)
             for o in self.dets
         )
+
+    def _pick_target(self, need_green: bool, current: dict | None = None) -> dict | None:
+        """选抓取目标；首绿阶段只在干净的单个绿块里选，宁可去撞散或换角度，也不硬抓。"""
+        return choose_target(
+            self.dets, need_green, current,
+            skip=lambda d: self._is_avoided(d) or (need_green and not self._is_clean_target(d, True)),
+        )
+
+    def _crowded_green_ahead(self) -> bool:
+        """眼前有绿块、但都挤着别的物块，首趟不能抓。"""
+        greens = choose_target(self.dets, True, skip=self._item_in_known_zone)
+        return greens is not None and choose_target(
+            self.dets, True, skip=lambda d: self._item_in_known_zone(d) or not self._is_clean_target(d, True)
+        ) is None
 
     # ------------------------------------------------------------------
     # State 1: SCAN
@@ -1656,6 +1702,7 @@ class Stage2Controller:
             offset = 180.0
         self.heading = wrap_yaw_deg(home + offset)
         self.relocate_count += 1
+        self.relocated_t = self.now
         self.fruitless_sweeps = 0
         return self._enter("SCAN", "MOVE_TURN", "relocate_turn", 2.5, yaw=self.heading, turn=True)
 
@@ -1689,7 +1736,7 @@ class Stage2Controller:
             and self.now - self.green_unverified_t >= REVISIT_WAIT_S
         ):
             return self._start_revisit()
-        goal = choose_target(self.dets, need_green, skip=self._is_avoided)
+        goal = self._pick_target(need_green)
         cv_pile = detect_ram_cluster(self.cv_blobs) if self.needs_pile_blobs else None
         pile = self._find_ram_target(need_green) if self.needs_pile_blobs else None
 
@@ -1747,6 +1794,9 @@ class Stage2Controller:
         if self.phase == "LOOK" and not self.expired:
             return self._cmd()
         if self.deadline is None or self.expired:
+            if need_green and self._crowded_green_ahead():
+                # 眼前的绿块都挤着别的物块，又撞不了：直接换个位置和角度，不在原地来回看
+                return self._start_relocate()
             recall_yaw = self._recall_item_yaw(need_green)
             if recall_yaw is not None:
                 self.heading = recall_yaw
@@ -1905,7 +1955,7 @@ class Stage2Controller:
             return self._rescan("approach_timeout")
 
         need_green = self.delivered_ordinary < 1
-        d = choose_target(self.dets, need_green, self.target, skip=self._is_avoided)
+        d = self._pick_target(need_green, self.target)
         if d is None:
             if _hazard_blocks_approach(self.target, self.dets, turning_in_place=self.turn_goal is not None):
                 return self._start_recover("approach_blue_ahead", turn_away=True)
@@ -1915,6 +1965,10 @@ class Stage2Controller:
             lost_grace = 0.40 if self.turn_goal is not None else 0.15
             if self.now >= self.last_seen_t + lost_grace:
                 self._note_target_loss(self.target_bearing)
+                if need_green and self._crowded_green_ahead():
+                    # 没丢，是转正后才看到旁边还有别的物块：这个方位先跳过，回去撞散或换角度
+                    self._note_target_loss(self.target_bearing)
+                    return self._rescan("target_not_clean")
                 return self._rescan("target_lost")
             if (self.target is not None and int(self.target["y2"]) >= 460) or any(
                 int(b["cid"]) == CID_HAZARD for b in self.dets
@@ -1984,14 +2038,18 @@ class Stage2Controller:
             if int(d["cid"]) in ITEM_CIDS
             and (in_closed_box(d) if closed else in_gray_pocket(d, closed=False))
         ]
+        need_green = self.delivered_ordinary < 1
         if closed:
-            box_dets = drop_duplicates(box_dets)
+            box_dets = drop_duplicates(box_dets, strict=need_green)
         inside = [int(d["cid"]) for d in box_dets]
         # Hard safety rule: ANY light-blue hazard inside pocket -> immediately open 63 deg & RECOVER!
         if CID_HAZARD in inside:
             return self._start_recover("blue_after_close" if closed else "blue_in_box")
 
-        need_green = self.delivered_ordinary < 1
+        if closed and need_green and len(inside) >= 2:
+            # 首趟只能 1 块：检查期间任何一帧看到多块就放下重抓，不能被后面漏检的帧盖掉
+            return self._start_recover("illegal_load")
+
         cargo = legal_load(inside, need_green)
         if inside and cargo is None:
             self.grab_invalid_hits += 1
@@ -2192,12 +2250,15 @@ class Stage2Controller:
             if any(in_closed_box(d) for d in self.dets if int(d["cid"]) == CID_HAZARD):
                 return self._start_recover("blue_after_close")
             return self._handle_deliver_retry("hazard_beside", detour=True)
+        need_green = self.delivered_ordinary < 1
         box_dets = drop_duplicates([
             d for d in self.dets
             if int(d["cid"]) in ITEM_CIDS and in_closed_box(d)
-        ])
+        ], strict=need_green)
         inside = [int(d["cid"]) for d in box_dets]
-        cargo = legal_load(inside, self.delivered_ordinary < 1)
+        if need_green and len(inside) >= 2:
+            return self._start_recover("illegal_load")    # 首趟多带即违规，途中任何一帧看到多块都不能再送
+        cargo = legal_load(inside, need_green)
         if cargo is not None and cargo == self.grab_prev_cargo:
             self._mark_load_checked()
             self.carrying_cid, self.carrying_cids = cargo, tuple(sorted(set(inside)))
@@ -3031,9 +3092,12 @@ class Stage2Controller:
                 return self._enter("DELIVER", "VERIFY", "prop_unstuck_verify", VERIFY_HOLD_S)
             if self.tangle_ram_ready and self.illegal_streak < ILLEGAL_BEFORE_MOVE:
                 return self._rescan("illegal_ram_ready")
-            if not self.recover_turn_away and not self.opponent_ahead:
-                goal = choose_target(self.dets, self.delivered_ordinary < 1, skip=self._is_avoided)
-                if goal is not None and self._is_clean_target(goal, self.delivered_ordinary < 1):
+            need_green = self.delivered_ordinary < 1
+            # 首绿连续被拒：同一角度再抓多半还是两个框（单块的两个面也会这样），换位置再来
+            same_again = need_green and self.illegal_streak >= ILLEGAL_BEFORE_MOVE
+            if not self.recover_turn_away and not self.opponent_ahead and not same_again:
+                goal = self._pick_target(need_green)
+                if goal is not None and self._is_clean_target(goal, need_green):
                     return self._start_approach(goal)
             delta = 55.0 * self.recover_turn_sign
             self.recover_turn_sign = -self.recover_turn_sign

@@ -1,6 +1,6 @@
 """2026-12-23 20:26（及 20:16）实车日志根因回归测试：
 1. 首绿从场地东侧（偏右）回安全区时，必须在区前先消除横向舱位偏差对准左舱，严禁贴近右舱时忽略 cx_err 直接推进右舱
-2. 首绿硬规：单趟严禁抓 2 块真绿块，但同一绿块近距左右双面重叠框必须合并为 1 块不误判
+2. 首绿硬规：单趟严禁抓 2 块真绿块；近距左右两框分不清是一块还是两块时，首绿阶段一律按两块拒载，首绿之后才合并
 3. 被画面左右边缘截断且跨度已超单半舱的安全区框严禁当成“半个舱”补全（防左舱被误认成右舱）；左舱内真实绿块在另一侧被截断时仍可基于地面坐标确认
 4. 卸货后退坡卡紫边触发 PROP_PUSH 撑地脱困时，脱困退开后必须进入 VERIFY 完成入舱确认，不得直接清空载货盲目转走
 5. 首绿确认解锁后：远处背景蓝块不得按像素距离误杀近处橙/黑块；转向锁定的边缘绿块不得压过干净高分块或顶着后方异类块强抓混装
@@ -105,7 +105,11 @@ def test_trip1_far_east_pickup_delivers_first_green_into_left_bay_and_confirms()
 
 
 def test_first_green_rejects_two_real_cubes_but_merges_single_cube_dual_faces():
-    """20:26 日志 [080] 两块真绿块并排在框内必须拒载（首绿硬规只能 1 块）；[175]/[415] 单块左右两面框合并为 1 块。"""
+    """20:26 日志 [080] 两块真绿块并排在框内必须拒载（首绿硬规只能 1 块）。
+
+    [175]/[415] 这类中心相距 150~170px 的两框，与 17:30、17:34 实车两块真绿的几何一样，画面上分不开：
+    首绿阶段（strict）必须按两块拒载，首绿之后仍合并为 1 块。
+    """
     two_greens = [
         _det_cx(CID_ORDINARY, 502, 439, 364, 72, 0.88),
         _det_cx(CID_ORDINARY, 836, 488, 307, 102, 0.56),
@@ -119,9 +123,12 @@ def test_first_green_rejects_two_real_cubes_but_merges_single_cube_dual_faces():
         (_det_cx(CID_ORDINARY, 1000, 558, 222, 335, 0.55), _det_cx(CID_ORDINARY, 831, 559, 228, 332, 0.53)),
         (_det_cx(CID_ORDINARY, 590, 546, 215, 331, 0.66), _det_cx(CID_ORDINARY, 438, 546, 226, 334, 0.51)),
     ):
+        kept = drop_duplicates([f1, f2], strict=True)
+        assert len(kept) == 2
+        assert legal_load([d["cid"] for d in kept], need_first_green=True) is None
         dedup_one = drop_duplicates([f1, f2])
         assert len(dedup_one) == 1
-        assert legal_load([d["cid"] for d in dedup_one], need_first_green=True) == CID_ORDINARY
+        assert legal_load([d["cid"] for d in dedup_one], need_first_green=False) == CID_ORDINARY
 
 
 def test_edge_clipped_zone_never_becomes_fake_right_half_and_real_left_bay_confirms():
