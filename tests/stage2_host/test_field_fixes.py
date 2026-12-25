@@ -128,9 +128,6 @@ def test_load_check_deduplicates_dual_face_and_resumes_approach():
     ctrl.carrying_cid, ctrl.carrying_cids = CID_ORDINARY, (CID_ORDINARY,)
     ctrl.carry_t = 0.5
     ctrl.home_zone_yaw = 0.0
-    # 两框中心距为框宽的 0.41 倍、重叠 0.60，首绿阶段的严格去重会当成两块拒载（宁可重抓也不冒多带的风险），
-    # 因此这里检验的是首绿确认之后的行为
-    ctrl.delivered_ordinary = 1
     ctrl._start_load_check("hazard_side_check")
     faces = [
         _det(CID_ORDINARY, 620, 540, 220, h=200, score=0.68),
