@@ -713,13 +713,14 @@ def test_approach_steering_rearm_stays_within_the_zone_normal_limit():
 
 @pytest.mark.parametrize("along_left", [0.48, 1.25])
 @pytest.mark.parametrize("side", [-1, 1])
-def test_delivery_without_zone_uses_recent_rim_to_rejoin_corridor(along_left, side):
+def test_delivery_without_zone_scans_near_rim_and_rejoins_from_midfield(along_left, side):
     ctrl = _delivery_at("APPROACH_ZONE")
     left = ctrl._home_lateral((0.0, 0.0)) + side * 0.80 - 0.75 * 0.66
     ctrl.home_rim_world = (ctrl._along_home((0.0, 0.0)) + along_left, left, left + 0.66, ctrl.now, ctrl.odo_path)
     cmd = _step(ctrl, 1000.06)
     if along_left < 0.70:
-        assert ctrl.phase == "RETRY_BACK" and side * ctrl.side_step_m > 0.35 and cmd.speed_pwm <= 0
+        assert (ctrl.phase, ctrl.deliver_retries, cmd.speed_pwm) == ("APPROACH_ZONE", 0, 0)
+        assert cmd.mode == sc.CTRL_MODE_TURN_YAW and side * cmd.target_yaw_deg < 0.0
     else:
         assert ctrl.phase == "APPROACH_ZONE" and -40.0 <= side * cmd.target_yaw_deg < -8.0
 
@@ -793,7 +794,12 @@ def test_laterally_blocked_delivery_changes_route_before_retrying_same_position(
     ctrl.last_cmd = ctrl._start_deliver("load_confirmed")
     ctrl.phase = "APPROACH_ZONE"
     monkeypatch.setattr(ctrl, "_remembered_bay_offset", lambda: (0.70, 0.65))
-    _step(ctrl, 1000.40)
+    edge = _det(CID_RED_ZONE, 68, 356, 136, h=76)
+    cmd = _step(ctrl, 1000.40, [edge])
+    assert ctrl.phase == "APPROACH_ZONE" and cmd.speed_pwm == 0
+    ctrl.door_checked = True
+    monkeypatch.setattr(ctrl, "_approach_ground_offset", lambda _: (0.70, 0.65))
+    _step(ctrl, 1000.45, [_det(CID_RED_ZONE, 800, 450, 600, h=170)])
     assert (ctrl.phase, ctrl.reason, ctrl.deliver_retries) == ("DETOUR_BACK", "staging_side_blocked", 0)
 
 
@@ -866,8 +872,8 @@ def test_1716_ramp_retune_still_boosts_before_unloading_when_snagged():
     ctrl = _delivery_at("APPROACH_ZONE", yaw=-6.0, cid=CID_ORDINARY)
     start = _det(CID_RED_ZONE, 777, 495, 1004, h=237, div_xy=(879, 368))
     cmd = _step(ctrl, 1000.10, [start], yaw=-6.0)
-    assert (ctrl.phase, cmd.speed_pwm) == ("RAMP_PUSH", 8100)
-    assert sc.CASUALTY_RAMP_PWM == 7500 and sc.PUSH_INSIDE_M == 0.105
+    assert (ctrl.phase, cmd.speed_pwm) == ("RAMP_PUSH", 7600)
+    assert sc.CASUALTY_RAMP_PWM == 7200 and sc.PUSH_INSIDE_M == 0.105
     snagged = _det(CID_RED_ZONE, 770, 515, 1014, h=255, div_xy=(885, 387))
     peak_pwm = 0
     t = 1000.10
