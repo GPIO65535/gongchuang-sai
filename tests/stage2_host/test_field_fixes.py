@@ -884,3 +884,77 @@ def test_1716_ramp_retune_still_boosts_before_unloading_when_snagged():
             break
     assert ctrl.phase == "UNLOAD" and cmd.plow_deg == PLOW_OPEN_DEG
 
+
+def test_1752_side_drive_ignores_parallel_rim_but_stops_for_head_on_rim():
+    ctrl = _delivery_at("SIDE_DRIVE", yaw=91.8)
+    ctrl.heading = 98.0
+    ctrl.side_step_m, ctrl.side_start_m = -0.65, ctrl.odo_signed
+    side = _det(CID_RED_ZONE, 1118.5, 466, 321, h=241)
+    cmd = _step(ctrl, 1000.06, [side], yaw=91.8)
+    assert ctrl.phase == "SIDE_DRIVE" and cmd.speed_pwm > 0
+
+    ahead = _det(CID_RED_ZONE, 640, 505, 400, h=241)
+    cmd = _step(ctrl, 1000.12, [ahead], yaw=98.0)
+    assert ctrl.reason in ("side_rim_ahead", "side_rim_close") and cmd.speed_pwm <= 0
+
+
+@pytest.mark.parametrize("yaw,width", [(5.8, 297), (-6.0, 270)])
+def test_1752_near_clipped_zone_backs_off_toward_staging(yaw, width):
+    ctrl = _delivery_at("APPROACH_ZONE", yaw=yaw)
+    zone = _det(CID_RED_ZONE, width / 2, 493, width, h=234)
+    cmd = _step(ctrl, 1000.10, [zone], yaw=yaw)
+    assert (ctrl.phase, ctrl.reason) == ("RETRY_BACK", "ramp_recheck")
+    assert cmd.mode != sc.CTRL_MODE_TURN_YAW
+    assert ctrl.side_step_m < 0.0 and ctrl.side_back_goal < ctrl.odo_signed
+    assert _step(ctrl, ctrl.back_from_t + 0.01, [zone], yaw=yaw).speed_pwm < 0
+
+
+@pytest.mark.parametrize("rim_y2", [280, 493])
+def test_1752_exhausted_detour_only_blocks_casualty_at_the_bay(rim_y2):
+    ctrl = _delivery_at("APPROACH_ZONE")
+    ctrl.last_zone_box = _det(CID_RED_ZONE, 640, rim_y2, 600, h=150)
+    ctrl.deliver_detours = 3
+    ctrl._handle_deliver_retry("hazard_in_path", detour=True)
+    assert (ctrl.state, ctrl.reason) == ("RECOVER", "deliver_exhausted_hazard_in_path")
+    if rim_y2 == 493:
+        assert ctrl.bay_blocked[True] == ctrl.now + 8.0
+    else:
+        assert ctrl.bay_blocked.get(True, 0.0) <= ctrl.now
+
+
+def test_1752_low_core_at_teeth_closes_and_weak_small_core_confirms():
+    ctrl = Stage2Controller()
+    _step(ctrl, 1000.0)
+    ctrl.delivered_ordinary = 1
+    ctrl._enter("GRAB", "SETTLE", "near_y2", 0.25)
+    _step(ctrl, 1000.26)
+    assert ctrl.phase == "PUSH"
+
+    at_teeth = _det(CID_CORE, 640, 660, 160, h=120)
+    _step(ctrl, 1000.31, [at_teeth])
+    assert (ctrl.phase, ctrl.reason) == ("CHECK", "item_in_box")
+
+    small = _det(CID_CORE, 930, 440, 90, h=68, score=0.21)
+    assert vp.in_gray_pocket(small, closed=True)
+    _step(ctrl, 1000.67, [small])
+    _step(ctrl, 1000.72, [small])
+    assert (ctrl.state, ctrl.reason, ctrl.carrying_cids) == ("DELIVER", "carry_confirmed", (CID_CORE,))
+
+
+def test_1752_reacquiring_zone_extends_expired_approach_deadline():
+    ctrl = _delivery_at("APPROACH_ZONE")
+    ctrl.home_rim_world = (0.95, -0.10, 0.40, ctrl.now, ctrl.odo_path)
+    assert _step(ctrl, 1000.05).target_yaw_deg == -42.0
+
+    ctrl.deadline = 1000.08
+    zone = _det(CID_RED_ZONE, 640, 310, 650, h=170)
+    _step(ctrl, 1000.10, [zone])
+    assert ctrl.phase == "APPROACH_ZONE" and ctrl.deadline == pytest.approx(1004.60)
+
+
+def test_ram_with_blue_respects_rim_beside_pile():
+    ctrl = _delivery_at("APPROACH_ZONE", alliance="blue")
+    ctrl.dets = [_det(CID_RED_ZONE, 251, 342, 502, h=130)]
+    assert ctrl._ram_unsafe(0.0, 640, 288, has_blue=True, allow_soft=True, active=True)
+    assert not ctrl._ram_unsafe(0.0, 640, 288, allow_soft=True, active=True)
+

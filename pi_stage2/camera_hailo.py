@@ -101,6 +101,7 @@ def decode_hailo_nms(
     item_conf: float = 0.25,
     zone_conf: float = 0.45,
     core_conf: float | None = None,
+    casualty_conf: float | None = None,
 ) -> list[dict]:
     """Decode Hailo NMS per-class [ymin, xmin, ymax, xmax, score] boxes to image pixels."""
     sx, sy, left, top = transform
@@ -113,6 +114,8 @@ def decode_hailo_nms(
         thr = zone_conf if cid in (4, 5) else item_conf
         if cid == 1 and core_conf is not None:
             thr = min(thr, core_conf)
+        elif cid == 2 and casualty_conf is not None:
+            thr = min(thr, casualty_conf)
         for row in raw_dets:
             ymin, xmin, ymax, xmax, score = row[:5]
             if score < thr or not np.isfinite((ymin, xmin, ymax, xmax, score)).all():
@@ -285,6 +288,7 @@ class HailoInferencer:
         item_conf: float = 0.25,
         zone_conf: float = 0.45,
         core_conf: float | None = None,
+        casualty_conf: float | None = None,
         infer_fn: Callable[[np.ndarray], list] | None = None,
     ) -> None:
         self.hef_path = Path(hef_path).expanduser()
@@ -292,6 +296,7 @@ class HailoInferencer:
         self.item_conf = float(item_conf)
         self.zone_conf = float(zone_conf)
         self.core_conf = core_conf
+        self.casualty_conf = casualty_conf
         self._infer_fn = infer_fn
 
         self.model_w = 640
@@ -393,6 +398,7 @@ class HailoInferencer:
             item_conf=self.item_conf if item_conf is None else float(item_conf),
             zone_conf=self.zone_conf if zone_conf is None else float(zone_conf),
             core_conf=self.core_conf,
+            casualty_conf=self.casualty_conf,
         )
         return dets, infer_ms
 
@@ -416,6 +422,7 @@ class CameraHailoSource:
         item_conf: float = 0.25,
         zone_conf: float = 0.45,
         core_conf: float | None = None,
+        casualty_conf: float | None = None,
         infer_fn: Callable[[np.ndarray], list] | None = None,
     ) -> None:
         self.class_names = load_class_names(classes_path)
@@ -426,6 +433,7 @@ class CameraHailoSource:
             item_conf=item_conf,
             zone_conf=zone_conf,
             core_conf=core_conf,
+            casualty_conf=casualty_conf,
             infer_fn=infer_fn,
         )
         self._last_frame_id = -1

@@ -144,6 +144,7 @@ class Stage2App:
             item_conf=self.item_conf,
             zone_conf=self.zone_conf,
             core_conf=FIRST_GREEN_CORE_CONF,
+            casualty_conf=0.20,
             infer_fn=infer_fn,
         )
         self.vision = VisionPipeline(geo_zone_fusion=True)

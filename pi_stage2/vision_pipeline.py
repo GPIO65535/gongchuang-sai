@@ -58,6 +58,7 @@ GRAY_CLOSED = (
 GRAY_TOOTH_LEFT = 269
 GRAY_TOOTH_RIGHT = 1066
 FIRST_GREEN_CORE_CONF = 0.16
+TARGET_CORE_CASUALTY_CONF = 0.20
 
 # Divider horizontal constraint (strictly prevents drifting to left/right rims)
 DIV_X_MIN_FRAC = 0.35
@@ -194,7 +195,8 @@ def in_closed_box(det: Mapping[str, Any], *, strict_first_green: bool = False) -
     灰框轮廓是贴地的，所以再看物块底边是否落在轮廓内。
     """
     cid = int(det["cid"])
-    if cid == CID_CORE and float(det.get("score", 1.0)) < (FIRST_GREEN_CORE_CONF if strict_first_green else 0.25):
+    core_conf = FIRST_GREEN_CORE_CONF if strict_first_green else TARGET_CORE_CASUALTY_CONF
+    if cid == CID_CORE and float(det.get("score", 1.0)) < core_conf:
         return False
     if in_gray_pocket(det, closed=True, strict_first_green=strict_first_green):
         return True
@@ -210,7 +212,8 @@ def in_gray_pocket(det: Mapping[str, Any], *, closed: bool, strict_first_green: 
     cid = int(det["cid"])
     if cid not in ITEM_CIDS:
         return False
-    if cid == CID_CORE and float(det.get("score", 1.0)) < (FIRST_GREEN_CORE_CONF if strict_first_green else 0.25):
+    core_conf = FIRST_GREEN_CORE_CONF if strict_first_green else TARGET_CORE_CASUALTY_CONF
+    if cid == CID_CORE and float(det.get("score", 1.0)) < core_conf:
         return False
     if strict_first_green and _in_first_green_envelope(det, closed=closed):
         return cid != CID_HAZARD or float(det.get("score", 1.0)) >= 0.25
@@ -239,7 +242,7 @@ def in_gray_pocket(det: Mapping[str, Any], *, closed: bool, strict_first_green: 
         if cid == CID_CORE:
             bw = int(det["x2"]) - int(det["x1"])
             bh = int(det["y2"]) - int(det["y1"])
-            return 360.0 <= x <= 880.0 and bw >= 130 and bh >= 100
+            return 300.0 <= x <= 960.0 and bw >= 72 and bh >= 52
         return True
     # Open gray gate capture zone (strictly inside left/right teeth)
     if not (GRAY_TOOTH_LEFT <= x <= GRAY_TOOTH_RIGHT):
@@ -248,7 +251,6 @@ def in_gray_pocket(det: Mapping[str, Any], *, closed: bool, strict_first_green: 
         340.0 <= x <= 940.0
         and y >= GRAB_OPEN_CY_MIN
         and int(det["y2"]) >= GRAB_OPEN_Y2_MIN
-        and (cid != CID_CORE or int(det["y2"]) < 620)
     )
 
 
@@ -1348,7 +1350,7 @@ def _filter_high_cam_dets(
             # 场外深色背景会被误认成很宽的黑块；同一深度的真黑块不可能宽这么多
             single_w = 0.27 * (y2 - GROUND_HORIZON_Y)
             if cid == CID_CORE:
-                if float(d.get("score", 1.0)) < item_conf:
+                if float(d.get("score", 1.0)) < min(item_conf, TARGET_CORE_CASUALTY_CONF):
                     continue
                 if int(d["x2"]) - int(d["x1"]) > BLACK_MAX_WIDTH_RATIO * single_w:
                     continue
@@ -1359,7 +1361,7 @@ def _filter_high_cam_dets(
             if (
                 cid == CID_CASUALTY
                 and d.get("source") == "yolo"
-                and float(d.get("score") or 0.0) < 0.35
+                and float(d.get("score") or 0.0) < 0.28
                 and any(bbox_iou(d, g) >= 0.90 for g in greens)
             ):
                 continue
