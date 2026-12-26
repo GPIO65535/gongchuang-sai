@@ -81,7 +81,7 @@ PLOW_PROP_DEG = 108           # Brief downward press against floor to lift chass
 # --- Field-tuned motion & vision parameters ---
 RAM_MAX = 25                  # Count ONLY completed push-through rams (keep breaking big piles!)
 PILE_AREA_PX = 9000           # OpenCV pile region floor (block count is judged in vision_pipeline)
-RAM_PWM = 14500               # 开局撞堆推力
+RAM_PWM = 15500               # 开局撞堆推力
 RAM_CHARGE_S = 0.70           # 接近堆后继续推散的时长
 MID_RAM_PWM = 13200           # Controlled mid-game scatter (separates clumps without over-scattering)
 MID_RAM_CHARGE_S = 0.48
@@ -1836,6 +1836,9 @@ class Stage2Controller:
         if goal is not None and not self.opponent_ahead and (after_ram or self._is_clean_target(goal, need_green)):
             return self._start_approach(goal)
 
+        if after_ram:
+            return self._start_relocate()
+
         # 3. 撞散挤在一起的 2~3 块 YOLO 聚团（含绿块挨着蓝/橙块）
         if pile is not None:
             ram_cmd = _try_start_ram(pile)
@@ -1843,7 +1846,7 @@ class Stage2Controller:
                 return ram_cmd
 
         # 4. 实在不能撞（例如紧贴安全区或刚撞过一次），还有合法目标就去抓
-        if goal is not None and not self.opponent_ahead and not after_ram:
+        if goal is not None and not self.opponent_ahead:
             return self._start_approach(goal)
 
         if self.phase in ("MOVE_TURN", "MOVE"):
@@ -1852,13 +1855,11 @@ class Stage2Controller:
         if self.phase == "TURN" and (
             self.expired or abs(wrap_yaw_deg(self.heading - self.yaw)) <= TURN_TOL_DEG
         ):
-            return self._enter("SCAN", "LOOK", "ram_done" if after_ram else "scan_settle", 0.12)
+            return self._enter("SCAN", "LOOK", "scan_settle", 0.12)
         if self.phase == "LOOK" and not self.expired:
             return self._cmd()
         if self.deadline is None or self.expired:
-            if after_ram and self.fruitless_sweeps >= SWEEPS_BEFORE_MOVE:
-                return self._rescan("scan_settle")
-            recall_yaw = None if after_ram else self._recall_item_yaw(need_green)
+            recall_yaw = self._recall_item_yaw(need_green)
             if recall_yaw is not None:
                 self.heading = recall_yaw
                 return self._enter("SCAN", "TURN", "recall_item", 1.8, yaw=self.heading, turn=True)
@@ -1868,10 +1869,7 @@ class Stage2Controller:
                     return self._start_revisit()
                 return self._start_relocate()
             self.heading = wrap_yaw_deg(self.yaw + SWEEP_STEP_DEG)
-            return self._enter(
-                "SCAN", "TURN", "ram_done" if after_ram else "search_sweep",
-                SWEEP_TURN_S, yaw=self.heading, turn=True,
-            )
+            return self._enter("SCAN", "TURN", "search_sweep", SWEEP_TURN_S, yaw=self.heading, turn=True)
         return self._cmd(yaw=self.heading, turn=True)
 
     # ------------------------------------------------------------------
