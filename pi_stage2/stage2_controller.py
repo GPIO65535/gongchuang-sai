@@ -93,7 +93,7 @@ TOUCH_M = 0.14                # 地面间距 <= 0.14m 视为挤在一起的物�
 TOUCH_BLUE_M = 0.18           # 蓝块挨着目标物块更远些也要先撞开
 RAM_SPOT_M = 0.35             # 同一处撞散冷却半径
 RAM_SPOT_S = 15.0             # 同一处小团块 15 秒内最多撞 1 次，大堆最多 2 次
-RAM_GAP_S = 5.5               # 撞堆之间的最短间隔，期间可以直接抓块
+RAM_GAP_S = 5.5               # 中场两次小团块撞散之间的最短间隔，先抓散开的块
 ITEM_MEM_S = 12.0             # 轻量级目标记忆时长，减少原地空扫
 ITEM_MEM_MAX_M = 1.80
 DUP_SCORE = 0.50              # 低头同一物块两面双框去重门限
@@ -336,7 +336,6 @@ def _hazard_blocks_delivery(
     close_only: bool = False,
     max_center_m: float | None = None,
     max_forward_m: float | None = None,
-    lateral_slope: float = 0.0,
 ) -> bool:
     """Return True if a light-blue hazard sits directly in our forward delivery path.
 
@@ -353,8 +352,6 @@ def _hazard_blocks_delivery(
     max_fwd = 0.55 if close_only else 1.05
     if max_forward_m is not None:
         max_fwd = min(max_fwd, max_forward_m)
-    route_shift_px = FOCAL_PX * lateral_slope
-    route_x = 640.0 + route_shift_px
     for d in dets:
         if int(d["cid"]) != CID_HAZARD:
             continue
@@ -362,13 +359,13 @@ def _hazard_blocks_delivery(
             continue
         if int(d["y2"]) < min_y2:
             continue
-        near_edge = min(max(route_x, float(d["x1"])), float(d["x2"]))
-        forward, lateral = ground_point(near_edge - route_shift_px, float(d["y2"]))
-        if forward > max_fwd or abs(lateral) > HAZARD_SIDE_M:
+        near_edge = min(max(640.0, float(d["x1"])), float(d["x2"]))
+        pt = ground_point(near_edge, float(d["y2"]))
+        if pt[0] > max_fwd or abs(pt[1]) > HAZARD_SIDE_M:
             continue
-        if max_center_m is not None and abs(ground_point(_cx(d) - route_shift_px, float(d["y2"]))[1]) > max_center_m:
+        if max_center_m is not None and abs(ground_point(_cx(d), float(d["y2"]))[1]) > max_center_m:
             continue
-        if rim_dist is not None and forward > rim_dist + 0.15:
+        if rim_dist is not None and pt[0] > rim_dist + 0.15:
             continue
         hx, hy = bbox_center(d)
         inside_blue_zone = any(
@@ -682,7 +679,7 @@ class Stage2Controller:
         self.ram_through_t: float | None = None
         self.last_pile: tuple[float, int] = (640.0, 360)
         self.ram_spots: list[tuple[float, float, float, bool]] = []   # (wx, wy, t, is_big)
-        self.last_ram_t = -1e9
+        self.last_small_ram_t = -1e9
         self.tangle_ram_ready = False
         self.turn_goal: float | None = None
         self.turn_side = False
@@ -1668,8 +1665,9 @@ class Stage2Controller:
 
     def _ram_spot_cooled_down(self, cx: float, y2: int, is_big: bool) -> bool:
         self.ram_spots = [s for s in self.ram_spots if self.now - s[2] <= RAM_SPOT_S]
-        if self.opening_done and not self.tangle_ram_ready and self.now - self.last_ram_t < RAM_GAP_S:
-            return True
+        if not is_big and self.opening_done and not self.tangle_ram_ready:
+            if self.now - self.last_small_ram_t < RAM_GAP_S:
+                return True
         wx, wy = self._to_world(ground_point(cx, float(y2)))
         hits = sum(1 for sx, sy, _, _ in self.ram_spots if math.hypot(sx - wx, sy - wy) <= RAM_SPOT_M)
         limit = 2 if is_big else 1
@@ -1678,7 +1676,8 @@ class Stage2Controller:
     def _record_ram_spot(self, cx: float, y2: int, is_big: bool) -> None:
         wx, wy = self._to_world(ground_point(cx, float(y2)))
         self.ram_spots.append((wx, wy, self.now, is_big))
-        self.last_ram_t = self.now
+        if not is_big:
+            self.last_small_ram_t = self.now
         self.tangle_ram_ready = False
 
     def _is_isolated_single(self, target: dict, *, strict_first_green: bool = False) -> bool:
@@ -1794,12 +1793,14 @@ class Stage2Controller:
             and self.now - self.green_unverified_t >= REVISIT_WAIT_S
         ):
             return self._start_revisit()
-        cooling = self.now - self.last_ram_t < RAM_GAP_S and not self.tangle_ram_ready
+        after_ram = self.reason == "ram_done"
         goal = choose_target(
             self.dets, need_green,
-            skip=lambda d: self._is_avoided(d) or (cooling and not self._is_clean_target(d, need_green)),
+            skip=lambda d: self._is_avoided(d) or (after_ram and not self._is_clean_target(d, need_green)),
         )
-        pile = self._find_ram_target(need_green) if self.needs_pile_blobs else None
+        can_ram = self.needs_pile_blobs and not after_ram
+        cv_pile = detect_ram_cluster(self.cv_blobs) if can_ram else None
+        pile = self._find_ram_target(need_green) if can_ram else None
 
         def _try_start_ram(p: tuple[float, int, bool, bool]) -> ControlCommand | None:
             px, py2, is_big, has_blue = p
@@ -1825,14 +1826,14 @@ class Stage2Controller:
                 "RAM", "AIM", "pile_detected", 0.95, yaw=aim, turn=abs(err) > 40.0
             )
 
-        # 开局或首绿前仍有大堆时，优先撞散。
-        if pile is not None and (not self.opening_done or (need_green and detect_ram_cluster(self.cv_blobs) is not None)):
+        # 1. 开局大堆或首绿未解锁前的 OpenCV 大堆（>=2.7 块）优先撞散；解锁后有干净单块先直接抓
+        if pile is not None and (not self.opening_done or (cv_pile is not None and need_green)):
             ram_cmd = _try_start_ram(pile)
             if ram_cmd is not None:
                 return ram_cmd
 
         # 2. 中场优先直接抓干净单块（少撞多送）；没有干净单块才去撞散聚团/残堆
-        if goal is not None and not self.opponent_ahead and self._is_clean_target(goal, need_green):
+        if goal is not None and not self.opponent_ahead and (after_ram or self._is_clean_target(goal, need_green)):
             return self._start_approach(goal)
 
         # 3. 撞散挤在一起的 2~3 块 YOLO 聚团（含绿块挨着蓝/橙块）
@@ -1842,7 +1843,7 @@ class Stage2Controller:
                 return ram_cmd
 
         # 4. 实在不能撞（例如紧贴安全区或刚撞过一次），还有合法目标就去抓
-        if goal is not None and not self.opponent_ahead:
+        if goal is not None and not self.opponent_ahead and not after_ram:
             return self._start_approach(goal)
 
         if self.phase in ("MOVE_TURN", "MOVE"):
@@ -1851,11 +1852,13 @@ class Stage2Controller:
         if self.phase == "TURN" and (
             self.expired or abs(wrap_yaw_deg(self.heading - self.yaw)) <= TURN_TOL_DEG
         ):
-            return self._enter("SCAN", "LOOK", "scan_settle", 0.12)
+            return self._enter("SCAN", "LOOK", "ram_done" if after_ram else "scan_settle", 0.12)
         if self.phase == "LOOK" and not self.expired:
             return self._cmd()
         if self.deadline is None or self.expired:
-            recall_yaw = self._recall_item_yaw(need_green)
+            if after_ram and self.fruitless_sweeps >= SWEEPS_BEFORE_MOVE:
+                return self._rescan("scan_settle")
+            recall_yaw = None if after_ram else self._recall_item_yaw(need_green)
             if recall_yaw is not None:
                 self.heading = recall_yaw
                 return self._enter("SCAN", "TURN", "recall_item", 1.8, yaw=self.heading, turn=True)
@@ -1865,7 +1868,10 @@ class Stage2Controller:
                     return self._start_revisit()
                 return self._start_relocate()
             self.heading = wrap_yaw_deg(self.yaw + SWEEP_STEP_DEG)
-            return self._enter("SCAN", "TURN", "search_sweep", SWEEP_TURN_S, yaw=self.heading, turn=True)
+            return self._enter(
+                "SCAN", "TURN", "ram_done" if after_ram else "search_sweep",
+                SWEEP_TURN_S, yaw=self.heading, turn=True,
+            )
         return self._cmd(yaw=self.heading, turn=True)
 
     # ------------------------------------------------------------------
@@ -2854,12 +2860,7 @@ class Stage2Controller:
                 self.detour_sign = -(self.detour_sign or 1.0)
                 self.detour_flipped = True
             if self.expired or self.opponent_ahead or blocked:
-                memory = None if blocked or self.opponent_ahead else self._remembered_bay_offset()
-                aim = (
-                    self._axis_heading(*memory, limit=HOME_YAW_CLAMP_DEG)
-                    if memory is not None and memory[1] > SIDE_CHECK_MAX_M else None
-                )
-                return self._start_deliver("detour_done", aim_override=aim)
+                return self._start_deliver("detour_done")
             return self._cmd(pwm=DRIVE_PWM, yaw=self.heading)
 
         if self.phase == "RETRY_BACK":
@@ -2980,16 +2981,6 @@ class Stage2Controller:
             else:
                 self.deliver_hazard_hits = 0
             if self.deliver_hazard_hits >= 2:
-                if best is not None and rim_m > SIDE_CHECK_MAX_M:
-                    heading = self._axis_heading(*self._approach_ground_offset(best))
-                    turn = wrap_yaw_deg(self.yaw - heading)
-                    if (
-                        TURN_TOL_DEG < abs(turn) <= AXIS_MAX_DEG and not self._turn_sweeps_hazard(heading)
-                        and not _hazard_blocks_delivery(
-                            self.dets, lateral_slope=math.tan(math.radians(turn))
-                        )
-                    ):
-                        return self._drive_to_axis(heading)
                 return self._handle_deliver_retry("hazard_in_path", detour=True)
             if best is not None and (self.no_zone_since is not None or self.zone_scan_leg > 0):
                 if self.deadline is not None:
@@ -3117,21 +3108,12 @@ class Stage2Controller:
             zone_y2 = int(best["y2"])
             off_signed = self._off_axis_deg(self.yaw)
             dx, depth = self._approach_ground_offset(best)
-            max_commit_err = min(165.0, max(115.0, 0.24 * zone_w))
-            _, _, div_x, used_fb = safe_zone_bay_bounds(best, self.carrying_cid or CID_ORDINARY)
-            wrong_side_of_div = not used_fb and (
-                640.0 < div_x + 15.0 if self.carrying_cid == CID_CASUALTY else 640.0 > div_x - 15.0
-            )
-            on_bay_line = (
-                not used_fb and not wrong_side_of_div
-                and abs(cx_err) <= max_commit_err and abs(off_signed) <= COMMIT_MAX_OFF_DEG
-            )
             cmd_yaw = self._approach_heading(
                 self.yaw - off_signed - math.degrees(math.atan2(dx, depth))
                 if strict_transport and near_push else _steer_heading(self.yaw, aim_x)
             )
             if not self.revisiting and (zone_y2 < RAMP_COMMIT_Y2 or abs(off_signed) > AXIS_MAX_DEG):
-                if abs(dx) > AXIS_LATERAL_M and not on_bay_line:
+                if abs(dx) > AXIS_LATERAL_M:
                     axis_yaw = self._axis_heading(dx, depth)
                     forward_room = depth - AXIS_STAGING_M
                     midfield = max(depth, rim_m) > AXIS_SIDE_STEP_M and zone_y2 < AXIS_SIDE_STEP_Y2
@@ -3142,6 +3124,7 @@ class Stage2Controller:
                     return self._cmd(yaw=self._approach_heading(compute_home_zone_yaw(self.mcu_zone, self.alliance)), turn=True)
 
             # Turn in-place only when far/moderately far and clearly off-center
+            max_commit_err = min(165.0, max(115.0, 0.24 * zone_w))
             need_aim_turn = zone_y2 < RAMP_COMMIT_Y2 and not self.plow_prelifted and abs(cx_err) > 155.0
             if need_aim_turn and self.zone_aim_rounds < 5:
                 self.zone_aim_rounds += 1
@@ -3155,6 +3138,12 @@ class Stage2Controller:
             # Ready to commit onto the 20mm purple ramp (STRICT bay-alignment invariant: NEVER blind-push into wrong bay!)
             if zone_y2 >= RAMP_COMMIT_Y2:
                 off_axis = abs(off_signed)
+                _, _, div_x, used_fb = safe_zone_bay_bounds(best, self.carrying_cid or CID_ORDINARY)
+                wrong_side_of_div = (not used_fb) and (
+                    (640.0 > div_x - 15.0)
+                    if self.carrying_cid != CID_CASUALTY
+                    else (640.0 < div_x + 15.0)
+                )
                 if not self.revisiting and (
                     zone_w < RAMP_COMMIT_MIN_W or abs(cx_err) > max_commit_err or wrong_side_of_div
                 ):
