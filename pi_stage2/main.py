@@ -47,7 +47,7 @@ from pi_stage2.uart_mcu import (
     UartMcu,
     wrap_yaw_deg,
 )
-from pi_stage2.vision_pipeline import VisionPipeline
+from pi_stage2.vision_pipeline import FIRST_GREEN_CORE_CONF, VisionPipeline
 from pi_stage2.web_server import (
     WebServer,
     list_log_files,
@@ -143,6 +143,7 @@ class Stage2App:
             rotate=rotate,
             item_conf=self.item_conf,
             zone_conf=self.zone_conf,
+            core_conf=FIRST_GREEN_CORE_CONF,
             infer_fn=infer_fn,
         )
         self.vision = VisionPipeline(geo_zone_fusion=True)
@@ -292,6 +293,7 @@ class Stage2App:
             plow_closed = telem.last_plow_deg >= int(round(0.5 * (PLOW_OPEN_DEG + PLOW_CLOSE_DEG)))
             need_blobs = self.auto_stage2 and self.controller.needs_pile_blobs and not low_cam
             alliance = self.alliance
+            item_conf = self.item_conf
 
         vframe = self.vision.process(
             frame,
@@ -304,6 +306,7 @@ class Stage2App:
             mcu_zone=telem.zone,
             mcu_yaw_deg=telem.yaw_deg,
             mcu_state=telem.state,
+            item_conf=item_conf,
         )
 
         with self.lock:

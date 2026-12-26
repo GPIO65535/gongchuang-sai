@@ -37,25 +37,27 @@ ZONE_CIDS = (CID_RED_ZONE, CID_BLUE_ZONE)
 
 # Calibrated 1280x720 gray-plow geometry (U7/U8 = 105/63, 160/63, 160/92)
 GRAY_HIGH_MASK = ((448, 719), (646, 568), (836, 719))
+GRAY_POCKET_BOTTOM_Y = 676
 GRAY_OPEN = (
     (178, 0),
     (1092, 0),
     (1173, 80),
     (1241, 240),
-    (1236, 676),
-    (37, 676),
+    (1236, GRAY_POCKET_BOTTOM_Y),
+    (37, GRAY_POCKET_BOTTOM_Y),
     (26, 240),
     (96, 80),
 )
 GRAY_CLOSED = (
-    (258, 676),
+    (258, GRAY_POCKET_BOTTOM_Y),
     (302, 310),
     (650, 100),
     (998, 310),
-    (1074, 676),
+    (1074, GRAY_POCKET_BOTTOM_Y),
 )
 GRAY_TOOTH_LEFT = 269
 GRAY_TOOTH_RIGHT = 1066
+FIRST_GREEN_CORE_CONF = 0.16
 
 # Divider horizontal constraint (strictly prevents drifting to left/right rims)
 DIV_X_MIN_FRAC = 0.35
@@ -80,7 +82,10 @@ TILT_CHECK_DEG = 15.0          # 斜得超过此值时左右定位误差变大�
 TILT_CLEAR_M = 0.010
 RIM_WIDTH_M = 0.03             # 紫边围栏宽度；压在围栏上按规则扣 10 分，不算入舱
 GROUND_K_M = ZONE_WIDTH_M * FOCAL_PX / ZONE_FULL_RATIO
-RIM_HIDE_FRAC = 0.111          # 围栏高 20mm、相机高约 0.2m：围栏顶上和围栏后面的底边看起来都更远
+RIM_HIDE_FRAC = 0.05           # 远于近距标定点时，给围栏遮挡底边留额外余量
+RIM_HIDE_REF_M = 0.42          # 近距标定点以内只使用围栏实宽和固定净空
+RIM_HIDE_OTHER_FRAC = 0.111    # 橙块和黑块保留原遮挡余量
+GREEN_FACE_M = 0.27 * GROUND_K_M / FOCAL_PX
 RIM_CLEAR_M = 0.005
 CONFIRM_MAX_M = 0.75           # 离前沿更远时，几个像素的误差就有 2cm 以上，分不清是否压在围栏或隔板上
 ZONE_SURE_FULL_M = 0.58        # 实车框折算的前沿长度：半舱 0.40~0.53m，完整 0.64~0.80m
@@ -162,19 +167,42 @@ def point_in_polygon(cx: float, cy: float, poly: tuple[tuple[int, int], ...]) ->
     return inside
 
 
-def in_closed_box(det: Mapping[str, Any]) -> bool:
+def _in_first_green_envelope(det: Mapping[str, Any], *, closed: bool) -> bool:
+    """Project the middle half of the block's footprint onto the tooth opening.
+
+    Near the camera the footprint can fall below the drawn gray-frame polygon.
+    Project it back onto the last ground row of the calibrated opening.
+    """
+    y2 = float(det["y2"])
+    if y2 < (190.0 if closed else GRAB_OPEN_CY_MIN):
+        return False
+    x, _ = bbox_center(det)
+    quarter_width = (float(det["x2"]) - float(det["x1"])) * 0.25
+    ground_y = min(y2 - 10.0, GRAY_POCKET_BOTTOM_Y - 1.0)
+    ground_x = min(GRAY_TOOTH_RIGHT, max(GRAY_TOOTH_LEFT, x))
+    if abs(x - ground_x) > quarter_width:
+        return False
+    return point_in_polygon(ground_x, ground_y, GRAY_CLOSED if closed else GRAY_OPEN) or (
+        closed and y2 >= GRAB_OPEN_Y2_MIN and point_in_polygon(ground_x, ground_y, GRAY_OPEN)
+    )
+
+
+def in_closed_box(det: Mapping[str, Any], *, strict_first_green: bool = False) -> bool:
     """合框后物块是否在框里，含贴着框尖那一侧的。
 
     靠框尖的物块在画面上方，中心偏高，in_gray_pocket 会漏掉它，混装就查不出来；
     灰框轮廓是贴地的，所以再看物块底边是否落在轮廓内。
     """
-    if in_gray_pocket(det, closed=True):
+    cid = int(det["cid"])
+    if cid == CID_CORE and float(det.get("score", 1.0)) < (FIRST_GREEN_CORE_CONF if strict_first_green else 0.25):
+        return False
+    if in_gray_pocket(det, closed=True, strict_first_green=strict_first_green):
         return True
     x, y2 = bbox_center(det)[0], float(det["y2"])
     return int(det["cid"]) in ITEM_CIDS and y2 >= 190.0 and point_in_polygon(x, y2 - 10.0, GRAY_CLOSED)
 
 
-def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:
+def in_gray_pocket(det: Mapping[str, Any], *, closed: bool, strict_first_green: bool = False) -> bool:
     """Check whether a low-cam (160 deg) YOLO detection lies inside the gray plow pocket.
 
     Blue hazards (cid=3) use an extra-wide safety envelope so they can NEVER enter the box.
@@ -182,6 +210,10 @@ def in_gray_pocket(det: Mapping[str, Any], *, closed: bool) -> bool:
     cid = int(det["cid"])
     if cid not in ITEM_CIDS:
         return False
+    if cid == CID_CORE and float(det.get("score", 1.0)) < (FIRST_GREEN_CORE_CONF if strict_first_green else 0.25):
+        return False
+    if strict_first_green and _in_first_green_envelope(det, closed=closed):
+        return cid != CID_HAZARD or float(det.get("score", 1.0)) >= 0.25
     x, y = bbox_center(det)
     if cid == CID_HAZARD:
         if float(det.get("score") or 1.0) < 0.25:
@@ -620,11 +652,11 @@ def item_in_target_bay(
     target_outer_unclipped = (not cut_right) if casualty else (not cut_left)
     near_corner_unclipped = (not cut_left) if off_axis_deg < 0.0 else (not cut_right)
     if used_fallback:
-        # 无实测中隔板时：单侧截断确认必须满足近端三维基准角完整在画内（未贴侧边且 y2<680 未贴底）且斜视不超过 20°
+        # 无实测中隔板时，目标舱外角必须可见。近角被裁切时还要实见接近整个前沿的宽度。
         valid_clipped_fb = (
             clipped_full
             and target_outer_unclipped
-            and near_corner_unclipped
+            and (near_corner_unclipped or line.span >= ZONE_SURE_FULL_M)
             and y2 < 680.0
             and abs(off_axis_deg) <= 20.0
         )
@@ -688,10 +720,7 @@ def _inside_bay_on_ground(
     frame_w: int = 1280,
     require_along: bool = False,
 ) -> bool:
-    """在地面坐标里复核物块是否真的越过围栏、落在目标舱内（只收紧，不放宽）。
-
-    围栏顶上的物块和紧贴围栏内侧的物块，底边看起来都比实际更远，因此必须超过两者的上限才算入舱。
-    """
+    """在地面坐标里复核物块是否越过围栏、落在目标舱内。"""
     if abs(off_axis_deg) > OBLIQUE_MAX_DEG:
         return False
     line = zone_front_line(zone, off_axis_deg, frame_w=frame_w)
@@ -699,18 +728,40 @@ def _inside_bay_on_ground(
         return False
     pt = ground_point(bbox_center(item)[0], float(item["y2"]), frame_w=frame_w)
     depth = line.depth(pt)
-    if depth < RIM_WIDTH_M + RIM_CLEAR_M + RIM_HIDE_FRAC * max(0.0, pt[0] - depth + RIM_WIDTH_M):
+    rim_range = pt[0] - depth + RIM_WIDTH_M
+    if cid == CID_ORDINARY:
+        hidden = RIM_HIDE_FRAC * max(0.0, rim_range - RIM_HIDE_REF_M)
+    else:
+        hidden = RIM_HIDE_OTHER_FRAC * max(0.0, rim_range)
+    if depth <= RIM_WIDTH_M + RIM_CLEAR_M + hidden:
         return False
     if depth > ZONE_DEPTH_M:
         return False
+    if cid == CID_ORDINARY:
+        # When the box looks like one face of a cube, its scale can reject a falsely high bottom edge.
+        width = float(item["x2"]) - float(item["x1"])
+        scale = width * pt[0] / (GREEN_FACE_M * FOCAL_PX)
+        if 0.90 <= scale <= 1.10:
+            center_from_width = (pt[0] / scale, pt[1] / scale)
+            if line.depth(center_from_width) <= RIM_WIDTH_M + RIM_CLEAR_M + 0.30 * GREEN_FACE_M:
+                return False
     along = line.from_left(pt)
     if along is None:
         return not require_along and abs(off_axis_deg) < OBLIQUE_CHECK_DEG
     # 整块都要离开侧边围栏和中隔板
-    if int(cid) == CID_CASUALTY:
+    casualty = int(cid) == CID_CASUALTY
+    if casualty:
         along = ZONE_WIDTH_M - along
     extra = TILT_CLEAR_M if abs(off_axis_deg) > TILT_CHECK_DEG else 0.0
-    return SIDE_CLEAR_M + extra < along < 0.5 * ZONE_WIDTH_M - DIVIDER_CLEAR_M - extra
+    divider_extra = extra
+    if line.div is not None:
+        div_x = float(zone["div_xy"][0])
+        gap = float(item["x1"]) - div_x if casualty else div_x - float(item["x2"])
+        if gap <= 0.0:
+            return False
+        if cid == CID_ORDINARY and gap * pt[0] / FOCAL_PX >= TILT_CLEAR_M + RIM_CLEAR_M:
+            divider_extra = 0.0
+    return SIDE_CLEAR_M + extra < along < 0.5 * ZONE_WIDTH_M - DIVIDER_CLEAR_M - divider_extra
 
 
 def obstacle_intersects_corridor(
@@ -1277,7 +1328,7 @@ def compute_stage1_cluster(dets: list[dict]) -> dict | None:
 
 
 def _filter_high_cam_dets(
-    raw_frame: np.ndarray, dets: list[dict], *, plow_closed: bool
+    raw_frame: np.ndarray, dets: list[dict], *, plow_closed: bool, item_conf: float
 ) -> list[dict]:
     """Filter horizon background noise, gray-plow nose self-hits, and green-over-orange ghosts."""
     greens = [
@@ -1296,8 +1347,11 @@ def _filter_high_cam_dets(
                 continue
             # 场外深色背景会被误认成很宽的黑块；同一深度的真黑块不可能宽这么多
             single_w = 0.27 * (y2 - GROUND_HORIZON_Y)
-            if cid == CID_CORE and int(d["x2"]) - int(d["x1"]) > BLACK_MAX_WIDTH_RATIO * single_w:
-                continue
+            if cid == CID_CORE:
+                if float(d.get("score", 1.0)) < item_conf:
+                    continue
+                if int(d["x2"]) - int(d["x1"]) > BLACK_MAX_WIDTH_RATIO * single_w:
+                    continue
             if not plow_closed and cid in (CID_ORDINARY, CID_CORE, CID_CASUALTY):
                 cx, cy = bbox_center(d)
                 if point_in_polygon(cx, cy, GRAY_HIGH_MASK):
@@ -1311,6 +1365,18 @@ def _filter_high_cam_dets(
                 continue
         kept.append(d)
     return kept
+
+
+def _geo_matches_yolo_zone(geo: dict, yolo: dict) -> bool:
+    if int(geo["cid"]) != int(yolo["cid"]):
+        return False
+    if bbox_iou(geo, yolo) >= 0.25:
+        return True
+    overlap_x = min(geo["x2"], yolo["x2"]) - max(geo["x1"], yolo["x1"])
+    narrow_width = min(geo["x2"] - geo["x1"], yolo["x2"] - yolo["x1"])
+    overlap_y = min(geo["y2"], yolo["y2"]) - max(geo["y1"], yolo["y1"])
+    in_upper_part = geo["y1"] >= yolo["y1"] - 40 and geo["y2"] <= yolo["y2"] + 25
+    return narrow_width > 0 and overlap_x >= 0.55 * narrow_width and (overlap_y > 0 or in_upper_part)
 
 
 class VisionPipeline:
@@ -1332,6 +1398,7 @@ class VisionPipeline:
         mcu_zone: int = 1,
         mcu_yaw_deg: float = 0.0,
         mcu_state: str = "UNKNOWN",
+        item_conf: float = 0.25,
     ) -> VisionFrame:
         if low_cam:
             # Low-cam (160 deg): v3 YOLO primary ONLY, ZERO low_cv black/orange synthesis.
@@ -1363,26 +1430,33 @@ class VisionPipeline:
                 gz = reclassify_zone_by_color(raw_frame, gz, expected_cid=expected_cid)
                 if gz is None:
                     continue
-                matched = None
-                for yz in yolo_zones:
-                    if int(yz["cid"]) == int(gz["cid"]) and bbox_iou(gz, yz) >= 0.25:
-                        matched = yz
-                        break
+                matched = max(
+                    (yz for yz in yolo_zones if _geo_matches_yolo_zone(gz, yz)),
+                    key=lambda yz: bbox_iou(gz, yz), default=None,
+                )
                 if matched is None:
                     dets.append(gz)
                     continue
-                if int(gz["x2"]) - int(gz["x1"]) > 1.25 * (int(matched["x2"]) - int(matched["x1"])):
+                front_seen_by_yolo = matched["y2"] > gz["y2"] + 45
+                if not front_seen_by_yolo and gz["x2"] - gz["x1"] > 1.25 * (matched["x2"] - matched["x1"]):
                     # YOLO 只框到半个舱而几何框更完整：以几何框为准
                     for key in ("x1", "y1", "x2", "y2", "div_xy"):
                         matched[key] = gz[key]
-                elif gz.get("div_xy") is not None and _is_valid_div_x(
-                    float(matched["x1"]), float(matched["x2"]), float(gz["div_xy"][0])
-                ):
-                    matched["div_xy"] = gz["div_xy"]
+                else:
+                    divider = matched.get("div_xy")
+                    geo_divider = gz.get("div_xy")
+                    valid_divider = divider is not None and _is_valid_div_x(matched["x1"], matched["x2"], divider[0]) and (
+                        matched["y1"] < divider[1] < matched["y2"]
+                    )
+                    if not valid_divider and (
+                        geo_divider is not None and _is_valid_div_x(matched["x1"], matched["x2"], geo_divider[0])
+                        and matched["y1"] < geo_divider[1] < matched["y2"]
+                    ):
+                        matched["div_xy"] = geo_divider
 
         dets = merge_zone_fragments(dedup_cross_class_zones(dets), raw_frame)
         dets = dedup_same_class_items(dets)
-        dets = _filter_high_cam_dets(raw_frame, dets, plow_closed=plow_closed)
+        dets = _filter_high_cam_dets(raw_frame, dets, plow_closed=plow_closed, item_conf=item_conf)
 
         cv_blobs = (
             detect_pile_blobs_cv(raw_frame, dets, plow_closed=plow_closed)
